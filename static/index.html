@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>冲浪课程智能人像分片助手</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- 顶部主操作栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">🏄‍♂️</span>
+      <span class="brand-title">冲浪课程智能分片助手</span>
+      <span class="brand-sub">本地离线 · 无显卡极速版</span>
+    </div>
+
+    <div class="session-bar">
+      <select id="sessionSelect" class="select" style="min-width: 240px;">
+        <option value="">-- 请先导入相机卡或照片目录 --</option>
+      </select>
+      <button class="btn btn-primary" onclick="openScanModal()">📂 导入相机卡 / 文件夹</button>
+    </div>
+
+    <div class="top-actions">
+      <button id="btnAutoCluster" class="btn btn-purple" onclick="runAutoCluster()" disabled title="忘记拍岸边点名照？一键自动聚类认出所有面孔">
+        ✨ 自动发现人物
+      </button>
+      <button id="btnAutoClassify" class="btn btn-primary" onclick="runAutoClassify()" disabled title="融合人脸 + 连拍序列 + 冲浪板颜色 + 防晒服特征自动分拣全卡照片">
+        🚀 一键智能分拣
+      </button>
+      <button id="btnExport" class="btn btn-success" onclick="openExportModal()" disabled>
+        📦 导出至百度网盘 / 本地
+      </button>
+    </div>
+  </header>
+
+  <!-- 主工作区 -->
+  <div class="workspace">
+    <!-- 左侧：筛选与教练课堂/学员花名册 -->
+    <aside class="sidebar">
+      <div class="filter-nav">
+        <div id="navAll" class="nav-item active" onclick="setFilter('all')">
+          <span>📷 全部照片</span>
+          <span id="cntAll" class="badge">0</span>
+        </div>
+        <div id="navReview" class="nav-item" onclick="setFilter('review')">
+          <span>⚠️ 待核对 (板色+防晒服/侧脸)</span>
+          <span id="cntReview" class="badge badge-warn">0</span>
+        </div>
+        <div id="navUnassigned" class="nav-item" onclick="setFilter('unassigned')"
+             ondragover="onAllowDrop(event)" ondragleave="onDragLeave(event)" ondrop="onDropToUnassigned(event)">
+          <span>❓ 未归类照片 (可拖入移除)</span>
+          <span id="cntUnassigned" class="badge">0</span>
+        </div>
+      </div>
+
+      <div class="sidebar-header">
+        <span>教练课堂与学员 (拖入照片直接归类)</span>
+        <div style="display:flex; gap:4px;">
+          <button class="btn btn-sm" onclick="openClassModal()">+ 课堂</button>
+          <button class="btn btn-sm" onclick="openStudentModal()">+ 学员</button>
+        </div>
+      </div>
+
+      <div id="rosterContainer" class="roster-scroll">
+        <!-- 动态渲染课堂与学员卡片 -->
+      </div>
+    </aside>
+
+    <!-- 右侧：照片网格与连拍分拣台 -->
+    <main class="main-stage">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <span id="currentViewTitle" style="font-weight:700; font-size:14px;">全部照片</span>
+          <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--text-muted); cursor:pointer;">
+            <input type="checkbox" id="chkGroupBurst" checked onchange="renderGallery()" />
+            按冲浪连拍组显示
+          </label>
+          <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; color:#38bdf8; cursor:pointer;" title="开启后，拖拽或修改1张照片时，同一组冲浪连拍照片会自动一起归入该学员">
+            <input type="checkbox" id="chkSyncBurstMove" checked />
+            🔗 拖拽/改分时整组连拍联动
+          </label>
+        </div>
+
+        <div class="toolbar-right">
+          <div style="display:flex; align-items:center; gap:5px; font-size:12px; color:var(--text-muted);">
+            <span>连拍间隔(秒):</span>
+            <input id="inputBurstGap" type="number" step="0.5" min="0.5" max="15" value="2.5" class="input" style="width:64px; padding:4px 6px;" />
+            <button class="btn btn-sm" onclick="applyRegroupBursts()">重新分组</button>
+          </div>
+          <button id="btnConfirmViewReview" class="btn btn-sm btn-warning" style="display:none;" onclick="confirmCurrentReview()">
+            ✅ 一键确认当前待核对照片
+          </button>
+        </div>
+      </div>
+
+      <!-- 批量选中操作条 -->
+      <div id="batchBar" class="batch-bar" style="display:none;">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <strong id="selCountText">已选 0 张</strong>
+          <button class="btn btn-sm" onclick="selectAllVisible()">全选当前列表</button>
+          <button class="btn btn-sm" onclick="clearSelection()">取消选择</button>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <select id="batchTargetStudent" class="select" style="padding:4px 8px;"></select>
+          <button class="btn btn-sm btn-primary" onclick="batchAssignSelected('replace')">移至该学员</button>
+          <button class="btn btn-sm" onclick="batchAssignSelected('add')" title="多人同框合照：同时保留原有学员并追加此学员">合照追加此学员</button>
+          <button class="btn btn-sm btn-warning" onclick="batchAssignSelected('confirm')">✓ 确认无误</button>
+          <button class="btn btn-sm btn-danger" onclick="batchAssignSelected('clear')">移回未归类</button>
+        </div>
+      </div>
+
+      <!-- 照片展示滚动区 -->
+      <div id="galleryContainer" class="gallery-scroll">
+        <div class="empty-guide">
+          <div style="font-size:40px; margin-bottom:10px;">📷 🏄‍♀️ 📦</div>
+          <h2 style="font-size:19px; margin-bottom:8px;">欢迎使用冲浪课程智能分片助手</h2>
+          <p style="font-size:13px; color:var(--text-muted);">
+            专为海边冲浪多教练同时授课跟拍设计 · 直读索尼 SD 卡 ARW/JPG · 纯 CPU 无显卡极速识别
+          </p>
+          <div class="steps-cards">
+            <div class="step-card">
+              <h4>① 插卡极速读取</h4>
+              <p>自动识别相机存储卡 DCIM，抽取内嵌缩略图并按毫秒级时间切分冲浪连拍序列。</p>
+            </div>
+            <div class="step-card">
+              <h4>② 岸边合照点选建档</h4>
+              <p>点开开课合照直接框选人头建课堂与学员；没拍点名照也能一键自动聚类认人。</p>
+            </div>
+            <div class="step-card">
+              <h4>③ 冲浪板色+防晒服打包</h4>
+              <p>人脸、连拍传播、冲浪板颜色+防晒服联合识别，同款黑湿衣也能按板色分清，直出百度网盘。</p>
+            </div>
+          </div>
+          <button class="btn btn-primary" style="padding:10px 22px; font-size:14px;" onclick="openScanModal()">
+            📂 立即选择相机 SD 卡或照片目录
+          </button>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 弹窗 1：导入相机卡 / 文件夹 -->
+  <div id="scanModal" class="modal-mask">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span>📂 导入相机存储卡 / 照片文件夹</span>
+        <button class="icon-btn" onclick="closeModal('scanModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>检测到的相机存储卡 / DCIM 目录（点击快速填入）：</label>
+          <div id="cameraDrivesList" class="drive-chips"></div>
+        </div>
+        <div class="form-group">
+          <label>照片源目录（支持索尼 DCIM/100MSDCF 或任意含 JPG / ARW 的文件夹）：</label>
+          <div class="form-row">
+            <input id="scanSourceDir" class="input" style="flex:1;" placeholder="例如 E:\DCIM\100MSDCF 或 D:\今日冲浪原片" />
+            <button class="btn" onclick="pickNativeFolder('scanSourceDir', '选择相机存储卡或照片文件夹')">浏览...</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group" style="flex:1;">
+            <label>按拍摄日期筛选（留空导入全部，填日期可跳过卡内旧照）：</label>
+            <input id="scanDateFilter" type="date" class="input" />
+          </div>
+          <div class="form-group" style="width:150px;">
+            <label>冲浪连拍间隔 (秒)：</label>
+            <input id="scanBurstGap" type="number" step="0.5" min="0.5" max="15" value="2.5" class="input" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>批次备注名称（可选）：</label>
+          <input id="scanSessionName" class="input" placeholder="例如：上午场冲浪课跟拍" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('scanModal')">取消</button>
+        <button class="btn btn-primary" onclick="submitScan()">开始极速扫描</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：新建 / 编辑教练课堂 -->
+  <div id="classModal" class="modal-mask">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-header">
+        <span id="classModalTitle">新建教练课堂</span>
+        <button class="icon-btn" onclick="closeModal('classModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editClassId" />
+        <div class="form-group">
+          <label>教练姓名：</label>
+          <input id="classCoachInput" class="input" placeholder="例如：阿强教练 / Lisa教练" />
+        </div>
+        <div class="form-group">
+          <label>上课时间段：</label>
+          <input id="classTimeInput" class="input" placeholder="例如：09点场 / 下午14点场" />
+        </div>
+        <div class="form-group">
+          <label>课堂名称：</label>
+          <input id="classNameInput" class="input" placeholder="例如：初级体验课A班" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('classModal')">取消</button>
+        <button class="btn btn-primary" onclick="submitClass()">保存课堂</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 3：新建 / 编辑学员 -->
+  <div id="studentModal" class="modal-mask">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-header">
+        <span id="studentModalTitle">学员信息设置</span>
+        <button class="icon-btn" onclick="closeModal('studentModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editStudentId" />
+        <div class="form-group">
+          <label>所属教练课堂：</label>
+          <select id="studentClassSelect" class="select"></select>
+        </div>
+        <div class="form-group">
+          <label>学员姓名 / 微信备注：</label>
+          <input id="studentNameInput" class="input" placeholder="例如：张三 / 小美(粉衣)" />
+        </div>
+        <div class="form-group">
+          <label>初始冲浪板主色（可选；若中途换板，AI 会按拍摄时间段自动追踪新板或按衣着豁免）：</label>
+          <select id="studentBoardColorSelect" class="select"></select>
+        </div>
+        <div class="form-group">
+          <label>衣着或其他备注（可选）：</label>
+          <input id="studentNoteInput" class="input" placeholder="例如：俱乐部黑防晒服 / 戴白帽" />
+        </div>
+        <div id="mergeStudentSection" class="form-group" style="display:none; border-top:1px solid var(--border); padding-top:10px;">
+          <label>与另一位重复人物合并（把当前人物的照片和特征并入目标学员）：</label>
+          <div class="form-row">
+            <select id="mergeTargetSelect" class="select" style="flex:1;"></select>
+            <button class="btn btn-warning" onclick="submitMergeStudent()">合并过去</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('studentModal')">取消</button>
+        <button class="btn btn-primary" onclick="submitStudent()">保存学员</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 4：大图查看 & 定妆合照人脸框选建档 -->
+  <div id="inspectModal" class="modal-mask">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <span id="inspectTitle">🎯 照片预览与定妆人脸/衣着绑定</span>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button class="btn btn-sm" onclick="stepInspectPhoto(-1)">◀ 上一张</button>
+          <button class="btn btn-sm" onclick="stepInspectPhoto(1)">下一张 ▶</button>
+          <button class="icon-btn" onclick="closeModal('inspectModal')">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="inspect-layout">
+          <div class="inspect-canvas-wrap">
+            <div class="inspect-img-box">
+              <img id="inspectImg" src="" alt="preview" />
+              <div id="faceBoxesLayer"></div>
+            </div>
+          </div>
+
+          <div class="inspect-side">
+            <div id="inspectStatusText" style="font-size:12px; color:#38bdf8; font-weight:600;">
+              正在检测画面中的人物面孔与防晒服特征...
+            </div>
+
+            <div id="selectedFaceCard" style="display:flex; align-items:center; gap:10px; background:var(--bg-app); padding:8px; border-radius:7px;">
+              <img id="selectedFaceAvatar" class="student-avatar" src="" alt="" style="display:none;" />
+              <div style="font-size:12px;">
+                <div id="selectedFaceLabel" style="font-weight:700;">当前选中：画面人物</div>
+                <div style="color:var(--text-muted); font-size:11px;">自动采集人脸 + 脚下冲浪板颜色 + 防晒服特征</div>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>方式 A：直接新建学员并绑定此人（岸边点名照 / 海里冲浪照均可）</label>
+              <select id="anchorNewClassSelect" class="select"></select>
+              <select id="anchorBoardColorSelect" class="select" title="可选：若岸边合照没拿冲浪板，可顺手选一下该学员用的板子颜色"></select>
+              <div class="form-row">
+                <input id="anchorNewStudentName" class="input" style="flex:1;" placeholder="输入新学员姓名，回车即建" onkeydown="if(event.key==='Enter') bindToNewStudent()" />
+                <button class="btn btn-primary" onclick="bindToNewStudent()">新建并绑定</button>
+              </div>
+            </div>
+
+            <div class="form-group" style="border-top:1px solid var(--border); padding-top:10px;">
+              <label>方式 B：补充绑定给已有学员（增加侧脸/湿衣样本，识别更准）</label>
+              <div class="form-row">
+                <select id="anchorExistingStudentSelect" class="select" style="flex:1;"></select>
+                <button class="btn btn-success" onclick="bindToExistingStudent()">绑定到此人</button>
+              </div>
+            </div>
+
+            <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-muted); cursor:pointer;">
+              <input type="checkbox" id="chkAnchorPropagateBurst" checked />
+              单人照时，自动将同一组连拍也归入该学员
+            </label>
+
+            <div style="border-top:1px solid var(--border); padding-top:10px;">
+              <div style="font-size:12px; color:var(--text-muted); margin-bottom:6px;">当前照片已归属标签：</div>
+              <div id="inspectCurrentTags" class="tag-pills"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 5：打包导出与百度网盘对接 -->
+  <div id="exportModal" class="modal-mask">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span>📦 按教练课堂与学员打包导出（支持百度网盘直出）</span>
+        <button class="icon-btn" onclick="closeModal('exportModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label>检测到的本机百度网盘同步空间 / 常用导出目录（点击选用）：</label>
+          <div id="baiduDirsList" class="drive-chips"></div>
+        </div>
+        <div class="form-group">
+          <label>导出目标根目录：</label>
+          <div class="form-row">
+            <input id="exportTargetDir" class="input" style="flex:1;" placeholder="选择百度网盘同步文件夹或本地硬盘目录" />
+            <button class="btn" onclick="pickNativeFolder('exportTargetDir', '选择百度网盘同步目录或导出位置')">浏览...</button>
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group" style="flex:1;">
+            <label>索尼输出文件格式策略：</label>
+            <select id="exportFormatMode" class="select">
+              <option value="jpg_preferred">网盘发学员推荐：导出 JPG（若仅拍了 ARW 纯 RAW 自动转高清 JPG）</option>
+              <option value="both">全套原片留底：同时拷贝 JPG + ARW (RAW)</option>
+              <option value="raw_only">后期修图模式：仅拷贝 ARW (RAW) 原片</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>网盘上传提速与手机秒看优化（可选）：</label>
+          <select id="exportResizePx" class="select">
+            <option value="0">保持原图完整分辨率（不缩放）</option>
+            <option value="3000">长边限制 3000px 高清（体积缩小约 70%，手机/平板极清晰，网盘上传飞快）</option>
+            <option value="2048">长边限制 2048px 轻享版（适合微信/网盘快速预览）</option>
+          </select>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px; font-size:13px;">
+          <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
+            <input type="checkbox" id="chkExportIncludeReview" checked />
+            包含“待核对(背影/衣着推测)”的照片（建议勾选，避免漏发精彩冲浪背影）
+          </label>
+          <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
+            <input type="checkbox" id="chkExportZip" />
+            同时为每位学员额外生成独立 <code>.zip</code> 压缩包
+          </label>
+          <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
+            <input type="checkbox" id="chkExportUnassigned" />
+            将未归类照片单独导出到 <code>00_未归类照片</code> 文件夹以便人工复查
+          </label>
+        </div>
+        <div id="exportResultBox" style="display:none; background:rgba(16,185,129,0.14); border:1px solid var(--success); padding:12px; border-radius:8px; font-size:12px; line-height:1.6;">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('exportModal')">关闭</button>
+        <button class="btn btn-success" onclick="submitExport()">开始打包导出</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 6：后台任务实时进度 -->
+  <div id="progressModal" class="modal-mask">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-header">
+        <span id="progressTitle">正在处理...</span>
+      </div>
+      <div class="modal-body">
+        <div class="progress-track">
+          <div id="progressBarFill" class="progress-fill"></div>
+        </div>
+        <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--text-muted);">
+          <span id="progressMsg">准备中...</span>
+          <span id="progressPct">0%</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastBox" class="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

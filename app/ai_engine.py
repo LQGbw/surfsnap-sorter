@@ -1,0 +1,1526 @@
+"""无显卡本地 AI 识别引擎：
+1. 人脸检测(YuNet) + 128维人脸特征(SFace)
+2. 冲浪者人体与冲浪板/滑板联合检测(YOLOv8n ONNX，COCO class 0=person, 36=skateboard, 37=surfboard)
+3. 冲浪板颜色/条纹特征 (去海水与白浪泡沫干扰) + 防晒服外观特征 双重联合 Re-ID
+4. 连拍抽帧传播 + 跨帧自动学板色（只要海里露过一次脸或手动拖过一张图，自动学会该学员脚下的板子颜色！）
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import threading
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+
+from app.database import append_student_embeddings, get_conn, upsert_photo_tag
+from app.paths import AVATARS_DIR, MODELS_DIR, THUMBS_DIR, ensure_runtime_dirs, resolve_model_path
+
+YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
+SFACE_FILENAME = "face_recognition_sface_2021dec.onnx"
+YOLO_FILENAME = "yolov8n.onnx"
+
+MODEL_MIRRORS: dict[str, list[str]] = {
+    YUNET_FILENAME: [
+        "https://hf-mirror.com/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
+        "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx",
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+    ],
+    SFACE_FILENAME: [
+        "https://hf-mirror.com/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx",
+        "https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx",
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+    ],
+    YOLO_FILENAME: [
+        "https://hf-mirror.com/Kalray/yolov8/resolve/main/yolov8n.onnx",
+        "https://hf-mirror.com/SpotLab/YOLOv8Detection/resolve/3005c6751fb19cdeb6b10c066185908faf66a097/yolov8n.onnx",
+        "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx",
+    ],
+}
+
+# 常用冲浪教学板预设色卡 (BGR) —— 供摄影师一键标记学员板色（即使岸边定妆照没拿板也能直接匹配海里背影！）
+BOARD_COLOR_PRESETS: dict[str, dict[str, Any]] = {
+    "yellow": {"label": "🟡 黄色板", "bgr": [(15, 225, 250), (30, 200, 235)]},
+    "orange": {"label": "🟠 橙色板", "bgr": [(15, 130, 248), (25, 110, 230)]},
+    "pink": {"label": "🩷 粉色板", "bgr": [(165, 95, 245), (140, 65, 235)]},
+    "red": {"label": "🔴 红色板", "bgr": [(35, 35, 225), (25, 25, 195)]},
+    "blue": {"label": "🔵 蓝色板", "bgr": [(230, 115, 20), (205, 90, 15)]},
+    "cyan": {"label": "🩵 青绿/薄荷板", "bgr": [(205, 220, 55), (185, 205, 85)]},
+    "green": {"label": "🟢 绿色板", "bgr": [(55, 195, 45), (45, 165, 35)]},
+    "purple": {"label": "🟣 紫色板", "bgr": [(205, 70, 145), (180, 55, 125)]},
+    "white": {"label": "⚪ 白色板", "bgr": [(242, 242, 240), (222, 225, 225)]},
+    "black": {"label": "⚫ 深色/黑板", "bgr": [(42, 42, 45), (28, 28, 30)]},
+}
+
+# SFace 128维余弦相似度阈值
+FACE_HIGH_THRESH = 0.42
+FACE_LOW_THRESH = 0.355
+
+# 冲浪板颜色 + 防晒服 + 时序分段动态融合阈值（兼容中途换板！）
+JOINT_BOARD_CLOTH_THRESH = 0.72
+BOARD_TIME_THRESH = 0.76
+CLOTH_SWAP_EXEMPT_THRESH = 0.80  # 衣着/泳裤特征高度吻合且全场唯一时，即便中途换了新板子也不一票否决
+CLOTH_SWAP_UNIQUE_MARGIN = 0.055  # 换板豁免要求衣着与第二名拉开明显差距（防止同款俱乐部黑湿衣误豁免）
+APPEARANCE_MARGIN_THRESH = 0.032
+SNAPSHOT_TIME_TAU_SEC = 1500.0  # 时序装备快照衰减常数 (25分钟)：优先匹配该时间点前后正在踩的板子
+
+_ENGINE_LOCK = threading.RLock()
+_DETECTOR: Any = None
+_RECOGNIZER: Any = None
+_YOLO_SESSION: ort.InferenceSession | None = None
+_PRESET_BOARD_VECS: dict[str, np.ndarray] = {}
+
+
+def check_models_ready() -> dict[str, Any]:
+    yunet_p = resolve_model_path(YUNET_FILENAME)
+    sface_p = resolve_model_path(SFACE_FILENAME)
+    yolo_p = resolve_model_path(YOLO_FILENAME)
+    face_ok = (
+        yunet_p.exists()
+        and yunet_p.stat().st_size > 100_000
+        and sface_p.exists()
+        and sface_p.stat().st_size > 10_000_000
+    )
+    yolo_ok = yolo_p.exists() and yolo_p.stat().st_size > 5_000_000
+    return {
+        "ready": face_ok and yolo_ok,
+        "face_ready": face_ok,
+        "yolo_ready": yolo_ok,
+        "yunet_path": str(yunet_p),
+        "sface_path": str(sface_p),
+        "yolo_path": str(yolo_p),
+        "models_dir": str(MODELS_DIR),
+    }
+
+
+def ensure_models(progress_cb: Callable[[str], None] | None = None) -> tuple[Path, Path, Path]:
+    """确保人脸与冲浪板检测 3 个轻量 ONNX 模型全部就绪（打包进 .exe 后完全离线运行）。"""
+    ensure_runtime_dirs()
+    min_sizes = {
+        YUNET_FILENAME: 100_000,
+        SFACE_FILENAME: 10_000_000,
+        YOLO_FILENAME: 5_000_000,
+    }
+    for fname, urls in MODEL_MIRRORS.items():
+        target = resolve_model_path(fname)
+        min_bytes = min_sizes[fname]
+        if target.exists() and target.stat().st_size >= min_bytes:
+            continue
+
+        target = MODELS_DIR / fname
+        tmp_target = MODELS_DIR / (fname + ".part")
+        last_err: Exception | None = None
+
+        for url in urls:
+            try:
+                if progress_cb:
+                    progress_cb(f"首次初始化：正在下载本地离线模型 {fname} ...")
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 SurfPhotoSorter/1.1"})
+                with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_target, "wb") as out:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                if tmp_target.exists() and tmp_target.stat().st_size >= min_bytes:
+                    os.replace(tmp_target, target)
+                    last_err = None
+                    break
+            except Exception as exc:
+                last_err = exc
+                if tmp_target.exists():
+                    try:
+                        tmp_target.unlink()
+                    except OSError:
+                        pass
+
+        if last_err is not None or not target.exists():
+            raise RuntimeError(f"无法下载模型 {fname}，请检查网络或将模型放入 {MODELS_DIR}: {last_err}")
+
+    return (
+        resolve_model_path(YUNET_FILENAME),
+        resolve_model_path(SFACE_FILENAME),
+        resolve_model_path(YOLO_FILENAME),
+    )
+
+
+def _safe_cv_model_path(model_path: Path) -> str:
+    """兼容 Windows 中文目录(如 d:\\人像识别)下 C++ 模型加载。"""
+    p_str = str(model_path)
+    try:
+        p_str.encode("ascii")
+        return p_str
+    except UnicodeEncodeError:
+        cache_dir = (
+            Path(os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "C:/Temp") / "SurfPhotoSorterModels"
+        )
+        os.makedirs(cache_dir, exist_ok=True)
+        dst = cache_dir / model_path.name
+        if not dst.exists() or dst.stat().st_size != model_path.stat().st_size:
+            shutil.copy2(model_path, dst)
+        return str(dst)
+
+
+def _get_models(progress_cb: Callable[[str], None] | None = None) -> tuple[Any, Any, ort.InferenceSession]:
+    global _DETECTOR, _RECOGNIZER, _YOLO_SESSION
+    with _ENGINE_LOCK:
+        if _DETECTOR is None or _RECOGNIZER is None or _YOLO_SESSION is None:
+            yunet_p, sface_p, yolo_p = ensure_models(progress_cb=progress_cb)
+            if _DETECTOR is None:
+                _DETECTOR = cv2.FaceDetectorYN.create(
+                    model=_safe_cv_model_path(yunet_p),
+                    config="",
+                    input_size=(640, 640),
+                    score_threshold=0.56,
+                    nms_threshold=0.3,
+                    top_k=50,
+                )
+            if _RECOGNIZER is None:
+                _RECOGNIZER = cv2.FaceRecognizerSF.create(model=_safe_cv_model_path(sface_p), config="")
+            if _YOLO_SESSION is None:
+                sess_opts = ort.SessionOptions()
+                sess_opts.intra_op_num_threads = max(2, min(6, (os.cpu_count() or 4)))
+                sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                _YOLO_SESSION = ort.InferenceSession(
+                    str(yolo_p),
+                    sess_options=sess_opts,
+                    providers=["CPUExecutionProvider"],
+                )
+        return _DETECTOR, _RECOGNIZER, _YOLO_SESSION
+
+
+def _imread_unicode(path: str | Path) -> np.ndarray | None:
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+        if data.size == 0:
+            return None
+        return cv2.imdecode(data, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def _imwrite_unicode(path: str | Path, img_bgr: np.ndarray, quality: int = 88) -> bool:
+    try:
+        ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            return False
+        buf.tofile(str(path))
+        return True
+    except Exception:
+        return False
+
+
+def l2_normalize(vec: np.ndarray) -> np.ndarray:
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-8:
+        return vec
+    return vec / norm
+
+
+def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.dot(a, b))
+
+
+# ==================== YOLOv8n 人体 + 冲浪板/滑板联合检测 ====================
+
+
+def detect_persons_and_boards(img_bgr: np.ndarray) -> dict[str, list[dict[str, Any]]]:
+    """
+    使用本地 YOLOv8n ONNX 同时检测画面中的：
+    - persons: COCO class 0 (冲浪者人体)
+    - boards: COCO class 37 (surfboard 冲浪板) 与 class 36 (skateboard 滑板)
+    纯 CPU 单张耗时约 18~30ms。
+    """
+    _, _, yolo_sess = _get_models()
+    h, w = img_bgr.shape[:2]
+    if h < 32 or w < 32:
+        return {"persons": [], "boards": []}
+
+    scale = min(640.0 / w, 640.0 / h)
+    nw, nh = int(round(w * scale)), int(round(h * scale))
+    dw, dh = (640 - nw) // 2, (640 - nh) // 2
+
+    resized = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas = np.full((640, 640, 3), 114, dtype=np.uint8)
+    canvas[dh : dh + nh, dw : dw + nw] = resized
+
+    blob = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0
+    blob = np.expand_dims(blob, axis=0)
+
+    input_name = yolo_sess.get_inputs()[0].name
+    preds = yolo_sess.run(None, {input_name: blob})[0][0]  # shape: (84, 8400)
+
+    boxes_xywh = preds[:4, :]  # cx, cy, bw, bh
+    person_scores = preds[4 + 0, :]
+    # 同时兼容 COCO surfboard(37) 与 skateboard(36)
+    board_scores = np.maximum(preds[4 + 37, :], preds[4 + 36, :])
+
+    def decode_category(scores_arr: np.ndarray, conf_th: float) -> list[dict[str, Any]]:
+        mask = scores_arr >= conf_th
+        if not np.any(mask):
+            return []
+        sub_boxes = boxes_xywh[:, mask].T
+        sub_scores = scores_arr[mask]
+
+        raw_rects: list[list[int]] = []
+        valid_scores: list[float] = []
+        for (cx, cy, bw, bh), sc in zip(sub_boxes, sub_scores):
+            x1 = int(round((cx - 0.5 * bw - dw) / scale))
+            y1 = int(round((cy - 0.5 * bh - dh) / scale))
+            rw = int(round(bw / scale))
+            rh = int(round(bh / scale))
+            x1 = max(0, min(w - 1, x1))
+            y1 = max(0, min(h - 1, y1))
+            rw = min(w - x1, max(1, rw))
+            rh = min(h - y1, max(1, rh))
+            if rw >= 14 and rh >= 10:
+                raw_rects.append([x1, y1, rw, rh])
+                valid_scores.append(float(sc))
+
+        if not raw_rects:
+            return []
+        keep = cv2.dnn.NMSBoxes(raw_rects, valid_scores, conf_th, 0.45)
+        out: list[dict[str, Any]] = []
+        if len(keep) > 0:
+            for k in np.array(keep).ravel():
+                bx, by, bw_i, bh_i = raw_rects[int(k)]
+                out.append(
+                    {
+                        "bbox": [bx, by, bw_i, bh_i],
+                        "bbox_norm": [
+                            round(bx / w, 4),
+                            round(by / h, 4),
+                            round(bw_i / w, 4),
+                            round(bh_i / h, 4),
+                        ],
+                        "score": round(valid_scores[int(k)], 4),
+                    }
+                )
+        out.sort(key=lambda d: d["score"] * ((d["bbox"][2] * d["bbox"][3]) ** 0.25), reverse=True)
+        return out[:10]
+
+    return {
+        "persons": decode_category(person_scores, conf_th=0.30),
+        "boards": decode_category(board_scores, conf_th=0.18),
+    }
+
+
+# ==================== 防晒服特征 + 冲浪板颜色/条纹特征提取 ====================
+
+
+def _estimate_ocean_bg_lab(img_bgr: np.ndarray) -> np.ndarray:
+    """从画面外围边框采样估计当前照片的海面/天空背景主色调 (CIE Lab)。"""
+    h, w = img_bgr.shape[:2]
+    small = cv2.resize(img_bgr, (min(w, 160), min(h, 120)), interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sh, sw = lab.shape[:2]
+    m_y, m_x = max(3, sh // 10), max(3, sw // 10)
+    border = np.concatenate(
+        [
+            lab[:m_y, :, :].reshape(-1, 3),
+            lab[-m_y:, :, :].reshape(-1, 3),
+            lab[:, :m_x, :].reshape(-1, 3),
+            lab[:, -m_x:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    return np.median(border, axis=0)
+
+
+def extract_board_color_descriptor(
+    board_patch_bgr: np.ndarray,
+    ocean_bg_lab: np.ndarray | None = None,
+    require_foreground_ratio: float = 0.0,
+) -> list[float] | None:
+    """
+    专门针对冲浪板/滑板设计的 76 维去海水去泡沫颜色与双色条纹特征向量：
+    1. 自动剔除与大海背景相近的海水像素；
+    2. 自动抑制高亮度低饱和度的白色浪花泡沫伪影（同时保留真实白板的纯净色度仓）；
+    3. 采用 18 色相高分辨分布 + CIE Lab (a*,b*) 2D 色度网格，精准区分黄板、橙板、粉板、红板、蓝板、薄荷青板、绿板、白板。
+    """
+    if board_patch_bgr is None or board_patch_bgr.size == 0:
+        return None
+    ph, pw = board_patch_bgr.shape[:2]
+    if ph < 8 or pw < 10:
+        return None
+
+    patch = cv2.resize(board_patch_bgr, (72, 48), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV).astype(np.float32)
+    lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+    # 中心椭圆高斯先验：冲浪板在检测框内部居中，四周角落多为海水和浪花
+    xs = np.linspace(-1.0, 1.0, 72, dtype=np.float32)
+    ys = np.linspace(-1.0, 1.0, 48, dtype=np.float32)
+    spatial_w = np.outer(np.exp(-1.5 * (ys**2)), np.exp(-1.5 * (xs**2)))
+
+    # 抑制大海背景像素
+    if ocean_bg_lab is not None:
+        # 重点比较色度 (a*, b*) 与明度偏离度
+        da = lab[:, :, 1] - float(ocean_bg_lab[1])
+        db = lab[:, :, 2] - float(ocean_bg_lab[2])
+        dl = (lab[:, :, 0] - float(ocean_bg_lab[0])) * 0.45
+        dist_bg = np.sqrt(da * da + db * db + dl * dl)
+        fg_mask = dist_bg >= 14.0
+        if require_foreground_ratio > 0:
+            if float(np.mean(fg_mask)) < require_foreground_ratio:
+                return None
+        bg_suppress = np.where(fg_mask, 1.0, 0.04).astype(np.float32)
+    else:
+        bg_suppress = np.ones((48, 72), dtype=np.float32)
+
+    h_ch = hsv[:, :, 0].ravel()  # 0..179
+    s_ch = hsv[:, :, 1].ravel()  # 0..255
+    v_ch = hsv[:, :, 2].ravel()  # 0..255
+    a_ch = lab[:, :, 1].ravel()
+    b_ch = lab[:, :, 2].ravel()
+
+    # 抑制细碎飞溅水花（极亮且无饱和度的边缘水沫），保留板面高饱和度色彩
+    foam_like = (v_ch > 225) & (s_ch < 24)
+    pixel_w = (spatial_w * bg_suppress).ravel()
+    pixel_w = np.where(foam_like, pixel_w * 0.22, pixel_w)
+
+    if float(pixel_w.sum()) < 1e-3:
+        return None
+
+    # 1) 18 色相 × 2 饱和度档位 = 36 维（高纯度彩色板的核心区分特征）
+    colored = s_ch >= 36
+    if np.any(colored):
+        hs_hist, _, _ = np.histogram2d(
+            h_ch[colored],
+            s_ch[colored],
+            bins=[18, 2],
+            range=[[0, 180], [36, 256]],
+            weights=pixel_w[colored] * (1.0 + s_ch[colored] / 255.0),
+        )
+        hs_vec = hs_hist.ravel().astype(np.float32)
+    else:
+        hs_vec = np.zeros(36, dtype=np.float32)
+
+    # 2) CIE Lab (a*, b*) 4x4 联合色度网格 (16维) + 8+8 边缘分布 (16维) = 32 维（抗逆光与阴影）
+    ab_2d, _, _ = np.histogram2d(
+        a_ch,
+        b_ch,
+        bins=[4, 4],
+        range=[[56, 200], [56, 200]],
+        weights=pixel_w,
+    )
+    a_1d, _ = np.histogram(a_ch, bins=8, range=[56, 200], weights=pixel_w)
+    b_1d, _ = np.histogram(b_ch, bins=8, range=[56, 200], weights=pixel_w)
+
+    # 3) 白板 / 浅粉浅蓝马卡龙板 / 黑板 明度-低饱和分布 = 8 维
+    low_sat_w = pixel_w * np.where(s_ch < 48, 1.0, 0.15)
+    v_hist, _ = np.histogram(v_ch, bins=8, range=[0, 256], weights=low_sat_w)
+
+    # 各子块均衡加权拼接 (共 36 + 16 + 16 + 8 = 76 维)
+    p_hs = hs_vec / (float(hs_vec.sum()) + float(v_hist.sum()) + 1e-6)
+    p_v = v_hist.astype(np.float32) / (float(hs_vec.sum()) + float(v_hist.sum()) + 1e-6)
+    ab_all = np.concatenate([ab_2d.ravel(), a_1d, b_1d]).astype(np.float32)
+    p_ab = ab_all / (float(ab_all.sum()) + 1e-6)
+
+    vec = np.concatenate([p_hs * 0.60, p_v * 0.60, p_ab * 0.40])
+    # Hellinger 核归一化
+    vec = np.sqrt(np.maximum(vec, 0.0))
+    vec = l2_normalize(vec)
+    return [round(float(x), 5) for x in vec]
+
+
+def get_preset_board_vector(color_key: str) -> np.ndarray | None:
+    """将摄影师手动选择的板色标签（如 'yellow' 黄板 / 'pink' 粉板）映射至同一 76 维特征空间。"""
+    key = (color_key or "").strip().lower()
+    if not key or key not in BOARD_COLOR_PRESETS:
+        return None
+    if key in _PRESET_BOARD_VECS:
+        return _PRESET_BOARD_VECS[key]
+
+    bgr_pair = BOARD_COLOR_PRESETS[key]["bgr"]
+    swatch = np.zeros((48, 72, 3), dtype=np.uint8)
+    swatch[:24, :] = bgr_pair[0]
+    swatch[24:, :] = bgr_pair[1]
+    desc = extract_board_color_descriptor(swatch, ocean_bg_lab=None)
+    if not desc:
+        return None
+    arr = np.array(desc, dtype=np.float32)
+    _PRESET_BOARD_VECS[key] = arr
+    return arr
+
+
+def extract_clothing_patch_descriptor(patch_bgr: np.ndarray) -> list[float] | None:
+    """提取冲浪者躯干防晒服/湿衣 180 维空间颜色特征。"""
+    if patch_bgr is None or patch_bgr.size == 0:
+        return None
+    h, w = patch_bgr.shape[:2]
+    if h < 16 or w < 12:
+        return None
+
+    patch = cv2.resize(patch_bgr, (64, 96), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    lab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB)
+
+    xs = np.linspace(-1.0, 1.0, 64, dtype=np.float32)
+    ys = np.linspace(-1.0, 1.0, 32, dtype=np.float32)
+    zone_weight = np.outer(np.exp(-0.6 * (ys**2)), np.exp(-2.2 * (xs**2)))
+
+    feats: list[np.ndarray] = []
+    for z in range(3):
+        r0, r1 = z * 32, (z + 1) * 32
+        z_hsv = hsv[r0:r1]
+        z_lab = lab[r0:r1]
+        w_flat = zone_weight.ravel()
+
+        h_ch = z_hsv[:, :, 0].ravel()
+        s_ch = z_hsv[:, :, 1].ravel()
+        v_ch = z_hsv[:, :, 2].ravel()
+        a_ch = z_lab[:, :, 1].ravel()
+        b_ch = z_lab[:, :, 2].ravel()
+
+        chroma_mask = s_ch >= 38
+        if np.any(chroma_mask):
+            hs_hist, _, _ = np.histogram2d(
+                h_ch[chroma_mask],
+                s_ch[chroma_mask],
+                bins=[12, 3],
+                range=[[0, 180], [38, 256]],
+                weights=w_flat[chroma_mask],
+            )
+            hs_vec = hs_hist.ravel().astype(np.float32)
+        else:
+            hs_vec = np.zeros(36, dtype=np.float32)
+
+        achroma_w = w_flat * np.where(s_ch < 55, 1.2, 0.35)
+        v_hist, _ = np.histogram(v_ch, bins=8, range=(0, 256), weights=achroma_w)
+        a_hist, _ = np.histogram(a_ch, bins=8, range=(64, 192), weights=w_flat)
+        b_hist, _ = np.histogram(b_ch, bins=8, range=(64, 192), weights=w_flat)
+
+        zone_vec = np.concatenate(
+            [hs_vec, v_hist.astype(np.float32), a_hist.astype(np.float32), b_hist.astype(np.float32)]
+        )
+        zone_vec = zone_vec / (float(zone_vec.sum()) + 1e-6)
+        feats.append(zone_vec)
+
+    full = np.sqrt(np.maximum(np.concatenate(feats), 0.0))
+    full = l2_normalize(full)
+    return [round(float(v), 5) for v in full]
+
+
+def _torso_patch_from_person_box(img_bgr: np.ndarray, pbox: list[int]) -> np.ndarray | None:
+    """从 YOLOv8 人体框中精准截取上半身防晒服核心区域（避开头部与小腿海水）。"""
+    h, w = img_bgr.shape[:2]
+    px, py, pw, ph = pbox
+    x1 = max(0, int(px + 0.16 * pw))
+    x2 = min(w, int(px + 0.84 * pw))
+    y1 = max(0, int(py + 0.18 * ph))
+    y2 = min(h, int(py + 0.65 * ph))
+    if (x2 - x1) < 12 or (y2 - y1) < 16:
+        return None
+    return img_bgr[y1:y2, x1:x2]
+
+
+def _torso_patch_below_face(img_bgr: np.ndarray, bbox: list[int]) -> np.ndarray | None:
+    img_h, img_w = img_bgr.shape[:2]
+    fx, fy, fw, fh = bbox
+    x1 = max(0, int(fx - 0.65 * fw))
+    x2 = min(img_w, int(fx + 1.65 * fw))
+    y1 = max(0, int(fy + 1.05 * fh))
+    y2 = min(img_h, int(fy + 3.8 * fh))
+    if (x2 - x1) < 14 or (y2 - y1) < 18:
+        return None
+    return img_bgr[y1:y2, x1:x2]
+
+
+def _pair_board_to_person(
+    person_bbox: list[int],
+    boards: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """在多人画面中，为特定冲浪者匹配其脚下踩着或手边抱着的冲浪板框。"""
+    if not boards:
+        return None
+    px, py, pw, ph = person_bbox
+    pcx = px + 0.5 * pw
+    p_bottom = py + ph
+
+    best_board = None
+    best_dist = 1e9
+    for b in boards:
+        bx, by, bw, bh = b["bbox"]
+        bcx = bx + 0.5 * bw
+        bcy = by + 0.5 * bh
+        # 水平方向靠近人体（脚下冲浪板较宽，放宽至 1.4 倍最大宽度）
+        dx = abs(bcx - pcx)
+        if dx > 1.45 * max(pw, bw):
+            continue
+        # 垂直方向：在脚下 (bcy 靠近 p_bottom) 或岸上竖抱在身侧 (与人体高度重叠)
+        if not (py - 0.25 * ph <= bcy <= p_bottom + 0.65 * ph):
+            continue
+        dist = dx + 0.6 * abs(bcy - p_bottom)
+        if dist < best_dist:
+            best_dist = dist
+            best_board = b
+    return best_board
+
+
+def _extract_foot_zone_board_vec(
+    img_bgr: np.ndarray,
+    person_bbox: list[int],
+    ocean_bg_lab: np.ndarray,
+) -> tuple[list[float] | None, list[int] | None]:
+    """
+    当冲浪板被白浪遮挡一半导致 YOLO 未单独框出板子时：
+    检测冲浪者脚底正下方区域；仅当脚底存在明显异于海水/白沫的冲浪板色块时才提取板色特征。
+    """
+    h, w = img_bgr.shape[:2]
+    px, py, pw, ph = person_bbox
+    y1 = max(0, int(py + 0.84 * ph))
+    y2 = min(h, int(py + 1.30 * ph))
+    x1 = max(0, int(px - 0.45 * pw))
+    x2 = min(w, int(px + 1.45 * pw))
+    if (y2 - y1) < 12 or (x2 - x1) < 20:
+        return None, None
+
+    foot_patch = img_bgr[y1:y2, x1:x2]
+    # 要求脚下至少 16% 的像素显著区别于大海背景色，才会认定存在外露板面
+    vec = extract_board_color_descriptor(foot_patch, ocean_bg_lab=ocean_bg_lab, require_foreground_ratio=0.16)
+    if vec is None:
+        return None, None
+    return vec, [x1, y1, x2 - x1, y2 - y1]
+
+
+def _locate_salient_surfer_box(img_bgr: np.ndarray, ocean_bg_lab: np.ndarray) -> list[int] | None:
+    """长焦俯趴/水花重度遮挡导致 YOLO 漏检人体时的显著性兜底定位框。"""
+    h, w = img_bgr.shape[:2]
+    scale = min(1.0, 480.0 / max(h, w))
+    small = cv2.resize(img_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sh, sw = lab.shape[:2]
+
+    color_dist = np.linalg.norm(lab - ocean_bg_lab, axis=2)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    grad = cv2.magnitude(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+
+    sal = (color_dist / (np.percentile(color_dist, 95) + 1e-4)) * 0.65 + (
+        grad / (np.percentile(grad, 95) + 1e-4)
+    ) * 0.35
+    yy, xx = np.mgrid[0:sh, 0:sw]
+    center_prior = np.exp(-2.0 * (((xx / sw) - 0.5) ** 2 + ((yy / sh) - 0.5) ** 2))
+    sal = cv2.GaussianBlur(sal * center_prior, (15, 15), 0)
+
+    mask = (sal >= float(np.percentile(sal, 88))).astype(np.uint8) * 255
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if num_labels <= 1:
+        return None
+
+    best_comp = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    bx, by, bw, bh = (
+        stats[best_comp, cv2.CC_STAT_LEFT],
+        stats[best_comp, cv2.CC_STAT_TOP],
+        stats[best_comp, cv2.CC_STAT_WIDTH],
+        stats[best_comp, cv2.CC_STAT_HEIGHT],
+    )
+    if bw * bh < 0.006 * (sw * sh):
+        return None
+    return [int(bx / scale), int(by / scale), int(bw / scale), int(bh / scale)]
+
+
+def save_face_avatar(img_bgr: np.ndarray, bbox: list[int], prefix: str = "face") -> str:
+    ensure_runtime_dirs()
+    h, w = img_bgr.shape[:2]
+    fx, fy, fw, fh = bbox
+    cx, cy = fx + 0.5 * fw, fy + 0.48 * fh
+    side = max(fw, fh) * 1.75
+    x1, y1 = max(0, int(cx - 0.5 * side)), max(0, int(cy - 0.5 * side))
+    x2, y2 = min(w, int(cx + 0.5 * side)), min(h, int(cy + 0.5 * side))
+    crop = img_bgr[y1:y2, x1:x2]
+    if crop.size == 0:
+        return ""
+    crop_resized = cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA)
+    digest = hashlib.md5(crop_resized.tobytes()[:2048]).hexdigest()[:12]
+    fname = f"{prefix}_{digest}.jpg"
+    _imwrite_unicode(AVATARS_DIR / fname, crop_resized, quality=88)
+    return fname
+
+
+# ==================== 单图全要素解析（人脸 + 人体防晒服 + 冲浪板颜色） ====================
+
+
+def analyze_single_photo(photo_row: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    """
+    提取单张照片中的：
+    1. faces: 所有人脸 128维特征 + 关联的防晒服特征 + 关联的冲浪板颜色特征；
+    2. objects: YOLOv8 检测出的冲浪者人体框与冲浪板框（供前端可视化点选与多目标定位）；
+    3. cloth_vec & board_vec: 画面主冲浪者的防晒服特征与脚下冲浪板颜色特征。
+    """
+    if not force and photo_row.get("ai_processed"):
+        return {
+            "faces": json.loads(photo_row.get("faces_json") or "[]"),
+            "cloth_vec": json.loads(photo_row.get("cloth_vec_json") or "[]"),
+            "board_vec": json.loads(photo_row.get("board_vec_json") or "[]"),
+            "objects": json.loads(photo_row.get("objects_json") or "[]"),
+        }
+
+    thumb_abs = THUMBS_DIR / photo_row["thumb_path"]
+    img_bgr = _imread_unicode(thumb_abs)
+    if img_bgr is None:
+        return {"faces": [], "cloth_vec": [], "board_vec": [], "objects": []}
+
+    detector, recognizer, _ = _get_models()
+    h, w = img_bgr.shape[:2]
+    ocean_bg_lab = _estimate_ocean_bg_lab(img_bgr)
+
+    # 1. YOLOv8n 检测人体与冲浪板
+    det_objs = detect_persons_and_boards(img_bgr)
+    persons = det_objs["persons"]
+    boards = det_objs["boards"]
+
+    # 为每个检测到的冲浪板预先提取去海水板色向量
+    for b in boards:
+        bx, by, bw, bh = b["bbox"]
+        b_patch = img_bgr[by : by + bh, bx : bx + bw]
+        b["board_vec"] = extract_board_color_descriptor(b_patch, ocean_bg_lab=ocean_bg_lab) or []
+
+    # 为每个人体提取防晒服向量，并自动配对脚下/身侧冲浪板
+    for p_obj in persons:
+        t_patch = _torso_patch_from_person_box(img_bgr, p_obj["bbox"])
+        p_obj["cloth_vec"] = extract_clothing_patch_descriptor(t_patch) if t_patch is not None else []
+        paired_b = _pair_board_to_person(p_obj["bbox"], boards)
+        if paired_b and paired_b.get("board_vec"):
+            p_obj["board_vec"] = paired_b["board_vec"]
+            p_obj["paired_board_bbox"] = paired_b["bbox"]
+        else:
+            fb_vec, fb_box = _extract_foot_zone_board_vec(img_bgr, p_obj["bbox"], ocean_bg_lab)
+            p_obj["board_vec"] = fb_vec or []
+            if fb_box:
+                p_obj["paired_board_bbox"] = fb_box
+
+    # 2. YuNet + SFace 人脸检测与特征提取，并与对应人体+冲浪板空间关联
+    faces_out: list[dict[str, Any]] = []
+    with _ENGINE_LOCK:
+        detector.setInputSize((w, h))
+        _, raw_faces = detector.detect(img_bgr)
+
+        if raw_faces is not None and len(raw_faces) > 0:
+            order = sorted(
+                range(len(raw_faces)),
+                key=lambda i: float(raw_faces[i][2] * raw_faces[i][3]) * float(raw_faces[i][-1]),
+                reverse=True,
+            )
+            for idx in order[:8]:
+                f_row = raw_faces[idx]
+                fx, fy, fw, fh = int(max(0, f_row[0])), int(max(0, f_row[1])), int(f_row[2]), int(f_row[3])
+                det_score = float(f_row[-1])
+                if fw < 18 or fh < 18:
+                    continue
+                aligned = recognizer.alignCrop(img_bgr, f_row)
+                feat = l2_normalize(recognizer.feature(aligned).ravel().astype(np.float32))
+
+                bbox = [fx, fy, fw, fh]
+                fcx, fcy = fx + 0.5 * fw, fy + 0.5 * fh
+
+                # 查找包含此人脸的 YOLOv8 人体框，以便直接拿到该人脚下的冲浪板！
+                matched_person = None
+                for p_obj in persons:
+                    px, py, pw, ph = p_obj["bbox"]
+                    if (px - 0.2 * pw <= fcx <= px + 1.2 * pw) and (py - 0.2 * ph <= fcy <= py + 0.55 * ph):
+                        matched_person = p_obj
+                        break
+
+                torso_patch = _torso_patch_below_face(img_bgr, bbox)
+                torso_vec = extract_clothing_patch_descriptor(torso_patch) if torso_patch is not None else None
+                if not torso_vec and matched_person and matched_person.get("cloth_vec"):
+                    torso_vec = matched_person["cloth_vec"]
+
+                face_board_vec = matched_person.get("board_vec", []) if matched_person else []
+                avatar_name = save_face_avatar(img_bgr, bbox, prefix=f"p{photo_row['id']}")
+
+                faces_out.append(
+                    {
+                        "bbox": bbox,
+                        "bbox_norm": [round(fx / w, 4), round(fy / h, 4), round(fw / w, 4), round(fh / h, 4)],
+                        "score": round(det_score, 4),
+                        "vec": [round(float(x), 5) for x in feat],
+                        "cloth_vec": torso_vec or [],
+                        "board_vec": face_board_vec or [],
+                        "avatar": avatar_name,
+                    }
+                )
+
+    # 3. 汇总本张照片主摄目标的防晒服特征 (whole_cloth_vec) 与冲浪板颜色特征 (whole_board_vec)
+    whole_cloth_vec: list[float] = []
+    whole_board_vec: list[float] = []
+
+    if persons:
+        whole_cloth_vec = persons[0].get("cloth_vec") or []
+        whole_board_vec = persons[0].get("board_vec") or []
+
+    if not whole_cloth_vec and faces_out and faces_out[0].get("cloth_vec"):
+        whole_cloth_vec = faces_out[0]["cloth_vec"]
+
+    if not whole_board_vec and boards and boards[0].get("board_vec"):
+        whole_board_vec = boards[0]["board_vec"]
+
+    # 若 YOLO 未检出直立人体（例如俯趴划水/重度水花），启动显著性兜底提取躯干与脚下冲浪板
+    if not whole_cloth_vec and not faces_out:
+        sal_box = _locate_salient_surfer_box(img_bgr, ocean_bg_lab)
+        if sal_box is not None:
+            sx, sy, sw_b, sh_b = sal_box
+            # 上半部作为防晒服，下半延伸区检测冲浪板
+            upper = img_bgr[sy : min(h, sy + int(0.68 * sh_b)), sx : min(w, sx + sw_b)]
+            whole_cloth_vec = extract_clothing_patch_descriptor(upper) or []
+            if not whole_board_vec:
+                lower = img_bgr[max(0, sy + int(0.62 * sh_b)) : min(h, sy + int(1.22 * sh_b)), sx : min(w, sx + sw_b)]
+                whole_board_vec = (
+                    extract_board_color_descriptor(lower, ocean_bg_lab=ocean_bg_lab, require_foreground_ratio=0.14)
+                    or []
+                )
+
+    objects_summary = [
+        {"type": "person", "bbox_norm": p["bbox_norm"], "score": p["score"]} for p in persons[:6]
+    ] + [
+        {"type": "surfboard", "bbox_norm": b["bbox_norm"], "score": b["score"]} for b in boards[:6]
+    ]
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE photos
+            SET ai_processed = 1, faces_json = ?, cloth_vec_json = ?, board_vec_json = ?, objects_json = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(faces_out),
+                json.dumps(whole_cloth_vec),
+                json.dumps(whole_board_vec),
+                json.dumps(objects_summary),
+                photo_row["id"],
+            ),
+        )
+
+    return {
+        "faces": faces_out,
+        "cloth_vec": whole_cloth_vec,
+        "board_vec": whole_board_vec,
+        "objects": objects_summary,
+    }
+
+
+def bind_anchor_photo_to_student(
+    session_id: int,
+    photo_id: int,
+    student_id: int,
+    face_index: int = 0,
+    propagate_burst: bool = True,
+) -> dict[str, Any]:
+    """
+    绑定代表照到指定学员：
+    - 若是岸边定妆照（带人脸，或同时抱着板）：采集人脸 + 防晒服 + 冲浪板特征；
+    - 若是海里冲浪照（哪怕是纯背影站在彩色冲浪板上！）：可直接采集该学员的【冲浪板颜色 + 湿防晒服】双特征！
+    """
+    with get_conn() as conn:
+        p_row = conn.execute("SELECT * FROM photos WHERE id = ? AND session_id = ?", (photo_id, session_id)).fetchone()
+        if not p_row:
+            raise ValueError("照片不存在")
+        photo = dict(p_row)
+
+    analysis = analyze_single_photo(photo)
+    faces = analysis["faces"]
+    cloth_vec = analysis["cloth_vec"]
+    board_vec = analysis["board_vec"]
+
+    chosen_face_vec: list[float] | None = None
+    chosen_cloth_vec: list[float] | None = cloth_vec or None
+    chosen_board_vec: list[float] | None = board_vec or None
+    avatar_name: str | None = None
+
+    if faces:
+        idx = min(max(0, face_index), len(faces) - 1)
+        f_obj = faces[idx]
+        chosen_face_vec = f_obj["vec"]
+        if f_obj.get("cloth_vec"):
+            chosen_cloth_vec = f_obj["cloth_vec"]
+        if f_obj.get("board_vec"):
+            chosen_board_vec = f_obj["board_vec"]
+        elif len(faces) == 1 and board_vec:
+            chosen_board_vec = board_vec
+        avatar_name = f_obj.get("avatar") or None
+    else:
+        thumb_abs = THUMBS_DIR / photo["thumb_path"]
+        img_bgr = _imread_unicode(thumb_abs)
+        if img_bgr is not None:
+            h, w = img_bgr.shape[:2]
+            avatar_name = save_face_avatar(
+                img_bgr,
+                [int(w * 0.25), int(h * 0.2), int(w * 0.5), int(h * 0.5)],
+                prefix=f"board_{photo_id}",
+            )
+
+    append_student_embeddings(
+        student_id=student_id,
+        face_vec=chosen_face_vec,
+        cloth_vec=chosen_cloth_vec,
+        board_vec=chosen_board_vec,
+        avatar_rel=avatar_name,
+    )
+
+    upsert_photo_tag(
+        session_id=session_id,
+        photo_id=photo_id,
+        student_id=student_id,
+        confidence=1.0,
+        source="manual",
+        needs_review=0,
+    )
+
+    propagated = 0
+    if propagate_burst and len(faces) <= 1 and photo.get("burst_id"):
+        with get_conn() as conn:
+            siblings = conn.execute(
+                "SELECT id FROM photos WHERE session_id = ? AND burst_id = ? AND id != ?",
+                (session_id, photo["burst_id"], photo_id),
+            ).fetchall()
+        for sib in siblings:
+            upsert_photo_tag(
+                session_id=session_id,
+                photo_id=int(sib["id"]),
+                student_id=student_id,
+                confidence=0.98,
+                source="burst_manual",
+                needs_review=0,
+            )
+            propagated += 1
+
+    return {
+        "has_face": bool(chosen_face_vec),
+        "has_cloth": bool(chosen_cloth_vec),
+        "has_board": bool(chosen_board_vec),
+        "faces_detected": len(faces),
+        "avatar": avatar_name or "",
+        "burst_propagated": propagated,
+    }
+
+
+def _select_keyframe_indices(n: int, limit: int = 3) -> list[int]:
+    if n <= limit:
+        return list(range(n))
+    candidates = [n // 2, n // 4, (3 * n) // 4, 0, n - 1, n // 3, (2 * n) // 3]
+    seen: list[int] = []
+    for c in candidates:
+        if 0 <= c < n and c not in seen:
+            seen.append(c)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
+def auto_cluster_unknown_faces(
+    session_id: int,
+    default_class_id: int | None = None,
+    max_new_students: int = 25,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """无岸边点名照时：自动抽帧聚类全卡面孔，并同步采集每人脚下关联的冲浪板颜色与防晒服特征！"""
+    _get_models(progress_cb=lambda msg: progress_cb(0, 100, msg) if progress_cb else None)
+
+    with get_conn() as conn:
+        photos = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM photos WHERE session_id = ? ORDER BY burst_id ASC, burst_index ASC",
+                (session_id,),
+            ).fetchall()
+        ]
+        existing_students = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM students WHERE session_id = ?", (session_id,)).fetchall()
+        ]
+
+    if not photos:
+        return {"created_students": 0}
+
+    burst_map: dict[int, list[dict[str, Any]]] = {}
+    for p in photos:
+        burst_map.setdefault(int(p["burst_id"]), []).append(p)
+
+    sampled_photos: list[dict[str, Any]] = []
+    for b_photos in burst_map.values():
+        for idx in _select_keyframe_indices(len(b_photos), limit=2):
+            sampled_photos.append(b_photos[idx])
+
+    face_samples: list[dict[str, Any]] = []
+    total = len(sampled_photos)
+    for i, p in enumerate(sampled_photos, start=1):
+        if progress_cb and (i % 4 == 0 or i == total):
+            progress_cb(i, total, f"正在抽帧扫描面孔与冲浪板特征 ({i}/{total})...")
+        res = analyze_single_photo(p)
+        for f_idx, f in enumerate(res["faces"]):
+            fw, fh = f["bbox"][2], f["bbox"][3]
+            if f["score"] >= 0.66 and fw >= 26 and fh >= 26:
+                face_samples.append(
+                    {
+                        "photo_id": p["id"],
+                        "burst_id": p["burst_id"],
+                        "face_index": f_idx,
+                        "vec": np.array(f["vec"], dtype=np.float32),
+                        "cloth_vec": f.get("cloth_vec") or [],
+                        "board_vec": f.get("board_vec") or (res["board_vec"] if len(res["faces"]) == 1 else []),
+                        "avatar": f.get("avatar") or "",
+                        "quality": float(f["score"]) * ((fw * fh) ** 0.35),
+                    }
+                )
+
+    if not face_samples:
+        return {"created_students": 0}
+
+    known_vecs: list[np.ndarray] = []
+    for st in existing_students:
+        for fv in json.loads(st.get("face_embeddings_json") or "[]"):
+            known_vecs.append(np.array(fv, dtype=np.float32))
+
+    unassigned_samples = [
+        s for s in face_samples if not (known_vecs and max(cosine_sim(s["vec"], kv) for kv in known_vecs) >= FACE_LOW_THRESH)
+    ]
+
+    unassigned_samples.sort(key=lambda x: x["quality"], reverse=True)
+    clusters: list[dict[str, Any]] = []
+
+    for s in unassigned_samples:
+        best_c = None
+        best_sim = -1.0
+        for c in clusters:
+            sim_center = cosine_sim(s["vec"], c["centroid"])
+            sim_top = max(cosine_sim(s["vec"], m["vec"]) for m in c["members"][:4])
+            sim = 0.5 * sim_center + 0.5 * sim_top
+            if sim > best_sim:
+                best_sim = sim
+                best_c = c
+
+        if best_c is not None and best_sim >= 0.40:
+            best_c["members"].append(s)
+            best_c["bursts"].add(s["burst_id"])
+            mat = np.stack([m["vec"] for m in best_c["members"][:8]], axis=0)
+            best_c["centroid"] = l2_normalize(mat.mean(axis=0))
+        else:
+            clusters.append({"centroid": s["vec"].copy(), "members": [s], "bursts": {s["burst_id"]}})
+
+    clusters.sort(key=lambda c: (len(c["bursts"]), len(c["members"])), reverse=True)
+    valid_clusters = ([c for c in clusters if len(c["members"]) >= 2] or clusters)[:max_new_students]
+
+    created = 0
+    base_idx = len(existing_students) + 1
+    import time
+
+    with get_conn() as conn:
+        for offset, c in enumerate(valid_clusters):
+            rep = c["members"][0]
+            face_protos = [m["vec"].tolist() for m in c["members"][:6]]
+            cloth_protos = [m["cloth_vec"] for m in c["members"][:6] if m["cloth_vec"]]
+            board_protos = [m["board_vec"] for m in c["members"][:6] if m["board_vec"]]
+            st_name = f"学员_{base_idx + offset:02d}"
+            conn.execute(
+                """
+                INSERT INTO students
+                (session_id, class_id, name, note, avatar_path, face_embeddings_json, cloth_embeddings_json, board_embeddings_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    default_class_id,
+                    st_name,
+                    f"自动发现 ({len(c['bursts'])}组连拍)",
+                    rep["avatar"],
+                    json.dumps(face_protos),
+                    json.dumps(cloth_protos),
+                    json.dumps(board_protos),
+                    time.time(),
+                ),
+            )
+            created += 1
+
+    return {"created_students": created, "faces_scanned": len(face_samples)}
+
+
+# ==================== 核心四重信号联合分类（人脸 + 连拍传播 + 冲浪板颜色 + 防晒服） ====================
+
+
+def auto_classify_session(
+    session_id: int,
+    fast_burst_mode: bool = True,
+    enable_clothing_fallback: bool = True,
+    clear_previous_auto: bool = True,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """
+    针对海边冲浪教学定制的联合识别流水线：
+    - 阶段 1：连拍抽帧人脸识别 + 同组冲浪连拍极速传播；
+      * 跨帧自学习：一旦某组海里连拍认出了某学员的脸（或摄影师之前手动拖过 1 张海里照片给该学员），
+        系统立即自动提取该帧他脚下的【冲浪板颜色特征】与【湿防晒服特征】加入其档案库！
+    - 阶段 2：【冲浪板颜色 (权重 58%) + 防晒服外观 (权重 42%) + 课堂时间窗】联合匹配纯背影/水花遮脸连拍！
+      * 彻底解决“整个俱乐部学员都穿同款黑色防晒服，全靠脚下不同颜色冲浪板区分人”的实战痛点。
+    """
+    _get_models(progress_cb=lambda msg: progress_cb(0, 100, msg) if progress_cb else None)
+
+    with get_conn() as conn:
+        students_raw = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM students WHERE session_id = ?", (session_id,)).fetchall()
+        ]
+        if not students_raw:
+            raise ValueError("当前批次还没有建立学员，请先点选定妆照建档或点击“自动发现人物”！")
+
+        if clear_previous_auto:
+            conn.execute(
+                "DELETE FROM photo_tags WHERE session_id = ? AND source NOT IN ('manual', 'burst_manual')",
+                (session_id,),
+            )
+
+        photos = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM photos WHERE session_id = ? ORDER BY burst_id ASC, burst_index ASC",
+                (session_id,),
+            ).fetchall()
+        ]
+        manual_tags = conn.execute(
+            """
+            SELECT pt.photo_id, pt.student_id, pt.source, p.capture_ts
+            FROM photo_tags pt
+            JOIN photos p ON p.id = pt.photo_id
+            WHERE pt.session_id = ? AND pt.source IN ('manual', 'burst_manual')
+            """,
+            (session_id,),
+        ).fetchall()
+
+    photos_by_id = {int(p["id"]): p for p in photos}
+    manual_photo_ids = {int(r["photo_id"]) for r in manual_tags}
+
+    # 构建每位学员的多模态特征库 + 带时间戳的装备轨迹快照 (snapshots: 解决中途换板问题！)
+    # 每个 snapshot = {"ts": float | None, "board_vec": np.ndarray | None, "cloth_vec": np.ndarray | None, "weight": float}
+    student_bank: dict[int, dict[str, Any]] = {}
+    for st in students_raw:
+        sid = int(st["id"])
+        f_list = [np.array(v, dtype=np.float32) for v in json.loads(st.get("face_embeddings_json") or "[]") if v]
+        c_list = [np.array(v, dtype=np.float32) for v in json.loads(st.get("cloth_embeddings_json") or "[]") if v]
+        b_list = [np.array(v, dtype=np.float32) for v in json.loads(st.get("board_embeddings_json") or "[]") if v]
+
+        snapshots: list[dict[str, Any]] = []
+        # 初始档案中的静态原型作为无时间戳兜底先验 (weight 略低于海里带精确时间戳的实拍快照)
+        max_init = max(len(c_list), len(b_list))
+        for idx_init in range(max_init):
+            snapshots.append(
+                {
+                    "ts": None,
+                    "cloth_vec": c_list[idx_init] if idx_init < len(c_list) else (c_list[0] if c_list else None),
+                    "board_vec": b_list[idx_init] if idx_init < len(b_list) else None,
+                    "is_preset": False,
+                }
+            )
+
+        preset_b = get_preset_board_vector(st.get("board_color") or "")
+        if preset_b is not None:
+            b_list.append(preset_b)
+            snapshots.append(
+                {
+                    "ts": None,
+                    "cloth_vec": c_list[0] if c_list else None,
+                    "board_vec": preset_b,
+                    "is_preset": True,
+                }
+            )
+
+        student_bank[sid] = {
+            "id": sid,
+            "name": st["name"],
+            "class_id": st["class_id"],
+            "board_color": st.get("board_color") or "",
+            "face_vecs": f_list,
+            "cloth_vecs": c_list,
+            "board_vecs": b_list,
+            "snapshots": snapshots,
+            "learned_boards_to_persist": [],
+            "timestamps": [],
+        }
+
+    # 从摄影师已手动标注的照片中提取【带精确拍摄时间戳】的装备快照（中途换板后只需确认1张，该时段新板色立即生效！）
+    photo_manual_student_counts: dict[int, list[int]] = {}
+    for r in manual_tags:
+        pid = int(r["photo_id"])
+        sid = int(r["student_id"])
+        photo_manual_student_counts.setdefault(pid, []).append(sid)
+        if sid in student_bank and r["capture_ts"]:
+            student_bank[sid]["timestamps"].append(float(r["capture_ts"]))
+
+    for pid, sids in photo_manual_student_counts.items():
+        if len(sids) == 1 and pid in photos_by_id:
+            sid = sids[0]
+            p_obj = photos_by_id[pid]
+            if sid in student_bank and len(student_bank[sid]["snapshots"]) < 24:
+                res_m = analyze_single_photo(p_obj)
+                b_arr = np.array(res_m["board_vec"], dtype=np.float32) if res_m["board_vec"] else None
+                c_arr = np.array(res_m["cloth_vec"], dtype=np.float32) if res_m["cloth_vec"] else None
+                if b_arr is not None:
+                    student_bank[sid]["board_vecs"].append(b_arr)
+                if c_arr is not None and len(student_bank[sid]["cloth_vecs"]) < 14:
+                    student_bank[sid]["cloth_vecs"].append(c_arr)
+                if b_arr is not None or c_arr is not None:
+                    student_bank[sid]["snapshots"].append(
+                        {
+                            "ts": float(p_obj["capture_ts"]),
+                            "cloth_vec": c_arr,
+                            "board_vec": b_arr,
+                            "is_preset": False,
+                        }
+                    )
+
+    if not any(
+        info["face_vecs"] or info["board_vecs"] or info["cloth_vecs"] for info in student_bank.values()
+    ):
+        raise ValueError("已创建的学员尚未绑定任何照片特征或冲浪板颜色，请先绑定代表照或设置板色！")
+
+    def match_face_vec(vec: np.ndarray) -> tuple[int | None, float]:
+        best_sid: int | None = None
+        best_score = -1.0
+        for sid, info in student_bank.items():
+            if not info["face_vecs"]:
+                continue
+            sc = max(cosine_sim(vec, pv) for pv in info["face_vecs"])
+            if sc > best_score:
+                best_score = sc
+                best_sid = sid
+        return best_sid, best_score
+
+    bursts: dict[int, list[dict[str, Any]]] = {}
+    for p in photos:
+        bursts.setdefault(int(p["burst_id"]), []).append(p)
+
+    total_bursts = len(bursts)
+    unmatched_bursts: list[tuple[int, list[dict[str, Any]], list[dict[str, Any]]]] = []
+
+    face_direct_cnt = 0
+    burst_prop_cnt = 0
+    board_cloth_match_cnt = 0
+    ai_inferred_frames = 0
+
+    # ============ 阶段一：连拍抽帧人脸识别 + 自动跨帧学习冲浪板颜色 ============
+    for b_idx, (bid, b_photos) in enumerate(bursts.items(), start=1):
+        if progress_cb and (b_idx % 3 == 0 or b_idx == total_bursts):
+            progress_cb(
+                b_idx,
+                total_bursts,
+                f"阶段 1/2：连拍抽帧人脸识别与自动学板色 ({b_idx}/{total_bursts} 组)...",
+            )
+
+        n = len(b_photos)
+        inspect_indices = list(range(n)) if (not fast_burst_mode or n <= 3) else _select_keyframe_indices(n, limit=3)
+
+        burst_high_students: dict[int, float] = {}
+        burst_low_students: dict[int, float] = {}
+        analyzed_cache: dict[int, dict[str, Any]] = {}
+
+        def run_on_indices(indices: list[int]) -> None:
+            nonlocal ai_inferred_frames, face_direct_cnt
+            for idx in indices:
+                if idx in analyzed_cache:
+                    continue
+                p = b_photos[idx]
+                was_cached = bool(p.get("ai_processed"))
+                res = analyze_single_photo(p)
+                if not was_cached:
+                    ai_inferred_frames += 1
+                analyzed_cache[idx] = res
+
+                for f in res["faces"]:
+                    f_vec = np.array(f["vec"], dtype=np.float32)
+                    sid, sim = match_face_vec(f_vec)
+                    if sid is None:
+                        continue
+                    if sim >= FACE_HIGH_THRESH:
+                        upsert_photo_tag(
+                            session_id=session_id,
+                            photo_id=int(p["id"]),
+                            student_id=sid,
+                            confidence=round(sim, 3),
+                            source="face",
+                            needs_review=0,
+                        )
+                        face_direct_cnt += 1
+                        burst_high_students[sid] = max(burst_high_students.get(sid, 0.0), sim)
+                        student_bank[sid]["timestamps"].append(float(p["capture_ts"]))
+
+                        # 跨帧自学习（带精确时间戳！）：记录该时刻他穿着什么防晒服、踩着哪块冲浪板，自动适应中途换板！
+                        c_arr_learned: np.ndarray | None = None
+                        b_arr_learned: np.ndarray | None = None
+                        if f.get("cloth_vec"):
+                            c_arr_learned = np.array(f["cloth_vec"], dtype=np.float32)
+                            if len(student_bank[sid]["cloth_vecs"]) < 14:
+                                student_bank[sid]["cloth_vecs"].append(c_arr_learned)
+                        b_vec_candidate = f.get("board_vec") or (res["board_vec"] if len(res["faces"]) == 1 else [])
+                        if b_vec_candidate:
+                            b_arr_learned = np.array(b_vec_candidate, dtype=np.float32)
+                            if len(student_bank[sid]["board_vecs"]) < 14:
+                                student_bank[sid]["board_vecs"].append(b_arr_learned)
+                            if len(student_bank[sid]["learned_boards_to_persist"]) < 4:
+                                student_bank[sid]["learned_boards_to_persist"].append(b_vec_candidate)
+                        if (c_arr_learned is not None or b_arr_learned is not None) and len(
+                            student_bank[sid]["snapshots"]
+                        ) < 32:
+                            student_bank[sid]["snapshots"].append(
+                                {
+                                    "ts": float(p["capture_ts"]),
+                                    "cloth_vec": c_arr_learned,
+                                    "board_vec": b_arr_learned,
+                                    "is_preset": False,
+                                }
+                            )
+
+                    elif sim >= FACE_LOW_THRESH:
+                        upsert_photo_tag(
+                            session_id=session_id,
+                            photo_id=int(p["id"]),
+                            student_id=sid,
+                            confidence=round(sim, 3),
+                            source="face_low",
+                            needs_review=1,
+                        )
+                        face_direct_cnt += 1
+                        burst_low_students[sid] = max(burst_low_students.get(sid, 0.0), sim)
+
+        run_on_indices(inspect_indices)
+
+        if fast_burst_mode and n > 3 and not burst_high_students:
+            more_indices = [i for i in _select_keyframe_indices(n, limit=6) if i not in analyzed_cache]
+            if more_indices:
+                run_on_indices(more_indices)
+
+        if burst_high_students:
+            # 若本组连拍仅属于单一学员，把本组其他已解析帧的带时间戳冲浪板快照也吸纳进他的时序轨迹库
+            if len(burst_high_students) == 1:
+                only_sid = next(iter(burst_high_students.keys()))
+                for c_idx, cached_res in analyzed_cache.items():
+                    if cached_res.get("board_vec"):
+                        b_arr_sib = np.array(cached_res["board_vec"], dtype=np.float32)
+                        if len(student_bank[only_sid]["board_vecs"]) < 14:
+                            student_bank[only_sid]["board_vecs"].append(b_arr_sib)
+                        if len(student_bank[only_sid]["snapshots"]) < 32:
+                            student_bank[only_sid]["snapshots"].append(
+                                {
+                                    "ts": float(b_photos[c_idx]["capture_ts"]),
+                                    "cloth_vec": np.array(cached_res["cloth_vec"], dtype=np.float32)
+                                    if cached_res.get("cloth_vec")
+                                    else None,
+                                    "board_vec": b_arr_sib,
+                                    "is_preset": False,
+                                }
+                            )
+
+            for idx, p in enumerate(b_photos):
+                pid = int(p["id"])
+                if pid in manual_photo_ids:
+                    continue
+                for sid, best_sim in burst_high_students.items():
+                    already_direct = False
+                    if idx in analyzed_cache:
+                        for f in analyzed_cache[idx]["faces"]:
+                            m_sid, m_sim = match_face_vec(np.array(f["vec"], dtype=np.float32))
+                            if m_sid == sid and m_sim >= FACE_LOW_THRESH:
+                                already_direct = True
+                                break
+                    if not already_direct:
+                        upsert_photo_tag(
+                            session_id=session_id,
+                            photo_id=pid,
+                            student_id=sid,
+                            confidence=round(best_sim * 0.96, 3),
+                            source="burst_face",
+                            needs_review=0,
+                        )
+                        burst_prop_cnt += 1
+        elif burst_low_students:
+            for p in b_photos:
+                pid = int(p["id"])
+                if pid in manual_photo_ids:
+                    continue
+                for sid, best_sim in burst_low_students.items():
+                    upsert_photo_tag(
+                        session_id=session_id,
+                        photo_id=pid,
+                        student_id=sid,
+                        confidence=round(best_sim * 0.94, 3),
+                        source="burst_face_low",
+                        needs_review=1,
+                    )
+                    burst_prop_cnt += 1
+        else:
+            rep_results = [analyzed_cache[i] for i in sorted(analyzed_cache.keys())]
+            unmatched_bursts.append((bid, b_photos, rep_results))
+
+    # 将阶段一自动学到的冲浪板特征写回学员档案，方便前端展示“🏄×N”已学板色状态
+    for sid, info in student_bank.items():
+        for bv in info["learned_boards_to_persist"]:
+            append_student_embeddings(sid, board_vec=bv)
+
+    # ============ 阶段二：时序分段板色 + 防晒服/下装 + 中途换板自适应豁免 联合背影匹配 ============
+    board_swap_rescued_cnt = 0
+    if enable_clothing_fallback and unmatched_bursts:
+        student_time_ranges: dict[int, tuple[float, float] | None] = {}
+        for sid, info in student_bank.items():
+            ts_list = info["timestamps"]
+            student_time_ranges[sid] = (min(ts_list), max(ts_list)) if ts_list else None
+
+        def calc_temporal_board_sim(info: dict[str, Any], b_queries: list[np.ndarray], q_ts: float) -> float:
+            """
+            计算在 q_ts 时刻该学员与当前冲浪板的【时序最近邻板色相似度】：
+            - 若学员中途换了板（甚至两人互换了板），距离 q_ts 时间越近的实拍板色快照权重越高；
+            - 静态预设板色作为初始温和先验 (系数 0.89)，遇到实拍新板自动让位。
+            """
+            best_val = 0.0
+            for snap in info["snapshots"]:
+                bp = snap.get("board_vec")
+                if bp is None:
+                    continue
+                raw_sim = max(cosine_sim(bq, bp) for bq in b_queries)
+                snap_ts = snap.get("ts")
+                if snap_ts is not None:
+                    dt = abs(q_ts - float(snap_ts))
+                    # 3分钟内系数 ~0.99，45分钟前换板前旧快照衰减至 ~0.865
+                    t_weight = 0.84 + 0.16 * float(np.exp(-dt / SNAPSHOT_TIME_TAU_SEC))
+                else:
+                    t_weight = 0.89
+                best_val = max(best_val, raw_sim * t_weight)
+            return best_val
+
+        u_total = len(unmatched_bursts)
+        for u_idx, (bid, b_photos, rep_results) in enumerate(unmatched_bursts, start=1):
+            if progress_cb and (u_idx % 4 == 0 or u_idx == u_total):
+                progress_cb(
+                    u_idx,
+                    u_total,
+                    f"阶段 2/2：时序板色 + 防晒服 + 换板自适应联合识别 ({u_idx}/{u_total} 组)...",
+                )
+
+            if all(int(p["id"]) in manual_photo_ids for p in b_photos):
+                continue
+
+            board_queries = [np.array(r["board_vec"], dtype=np.float32) for r in rep_results if r.get("board_vec")]
+            cloth_queries = [np.array(r["cloth_vec"], dtype=np.float32) for r in rep_results if r.get("cloth_vec")]
+
+            if not board_queries and not cloth_queries:
+                continue
+
+            burst_ts = float(b_photos[len(b_photos) // 2]["capture_ts"])
+            candidates_scored: list[tuple[float, int, str]] = []  # (score, student_id, match_mode)
+            pure_cloth_ranking: list[tuple[float, int]] = []
+
+            for sid, info in student_bank.items():
+                has_board_proto = any(s.get("board_vec") is not None for s in info["snapshots"])
+                has_board_match = bool(board_queries and has_board_proto)
+                has_cloth_match = bool(cloth_queries and info["cloth_vecs"])
+                if not has_board_match and not has_cloth_match:
+                    continue
+
+                b_sim = calc_temporal_board_sim(info, board_queries, burst_ts) if has_board_match else 0.0
+                c_sim = (
+                    max(cosine_sim(cq, cp) for cq in cloth_queries for cp in info["cloth_vecs"])
+                    if has_cloth_match
+                    else 0.0
+                )
+
+                # 课堂活跃时间窗修正
+                tr = student_time_ranges.get(sid)
+                time_adj = 0.0
+                if tr is not None:
+                    if tr[0] - 1800 <= burst_ts <= tr[1] + 1800:
+                        time_adj = 0.02
+                    elif min(abs(burst_ts - tr[0]), abs(burst_ts - tr[1])) > 2.5 * 3600:
+                        time_adj = -0.07
+
+                if has_cloth_match:
+                    pure_cloth_ranking.append((c_sim + time_adj, sid))
+
+                if has_board_match and has_cloth_match:
+                    # 通道 A：当前时段板色 (55%) + 防晒服/下装 (45%) 协同吻合
+                    fused = 0.55 * b_sim + 0.45 * c_sim + time_adj
+                    mode = "burst_board_cloth"
+                elif has_board_match:
+                    fused = b_sim + time_adj
+                    mode = "burst_board"
+                else:
+                    fused = c_sim * 0.94 + time_adj
+                    mode = "burst_cloth"
+
+                candidates_scored.append((fused, sid, mode))
+
+            chosen_sid: int | None = None
+            chosen_sc: float = 0.0
+            chosen_mode: str = ""
+
+            if candidates_scored:
+                candidates_scored.sort(key=lambda x: x[0], reverse=True)
+                best_sc, best_sid, best_mode = candidates_scored[0]
+                second_sc = candidates_scored[1][0] if len(candidates_scored) > 1 else 0.0
+                margin = best_sc - second_sc
+
+                if best_mode == "burst_board_cloth":
+                    if best_sc >= JOINT_BOARD_CLOTH_THRESH and (
+                        len(candidates_scored) == 1 or margin >= APPEARANCE_MARGIN_THRESH
+                    ):
+                        chosen_sid, chosen_sc, chosen_mode = best_sid, best_sc, best_mode
+                elif best_mode == "burst_board":
+                    if best_sc >= BOARD_TIME_THRESH and (
+                        len(candidates_scored) == 1 or margin >= APPEARANCE_MARGIN_THRESH
+                    ):
+                        chosen_sid, chosen_sc, chosen_mode = best_sid, best_sc, best_mode
+                else:
+                    if best_sc >= (CLOTH_SWAP_EXEMPT_THRESH * 0.94) and (
+                        len(candidates_scored) == 1 or margin >= CLOTH_SWAP_UNIQUE_MARGIN
+                    ):
+                        chosen_sid, chosen_sc, chosen_mode = best_sid, best_sc, best_mode
+
+            # 通道 B：【中途换板自适应豁免】
+            # 若学员中途换了一块新冲浪板（导致板色分拉低未过通道A，或旧板被别人接手），
+            # 但他身上的防晒服/冲浪裤特征高度吻合且在全场学员中具有明显唯一性（非同款制服），则绝不因换板而漏判！
+            if pure_cloth_ranking:
+                pure_cloth_ranking.sort(key=lambda x: x[0], reverse=True)
+                top_c_sc, top_c_sid = pure_cloth_ranking[0]
+                sec_c_sc = pure_cloth_ranking[1][0] if len(pure_cloth_ranking) > 1 else 0.0
+                cloth_margin = top_c_sc - sec_c_sc
+
+                is_cloth_uniquely_dominant = top_c_sc >= CLOTH_SWAP_EXEMPT_THRESH and (
+                    len(pure_cloth_ranking) == 1 or cloth_margin >= CLOTH_SWAP_UNIQUE_MARGIN
+                )
+                # 仅当没有其他学员在当前时段以高置信度(>=0.79)同时满足“板色+衣着”时，启用换板衣着豁免
+                if is_cloth_uniquely_dominant and (chosen_sid is None or (chosen_sid != top_c_sid and chosen_sc < 0.79)):
+                    chosen_sid = top_c_sid
+                    chosen_sc = top_c_sc * 0.94
+                    chosen_mode = "burst_cloth_swap"
+
+            if chosen_sid is not None:
+                for p in b_photos:
+                    pid = int(p["id"])
+                    if pid in manual_photo_ids:
+                        continue
+                    upsert_photo_tag(
+                        session_id=session_id,
+                        photo_id=pid,
+                        student_id=chosen_sid,
+                        confidence=round(min(0.96, chosen_sc), 3),
+                        source=chosen_mode,
+                        needs_review=1,
+                    )
+                    board_cloth_match_cnt += 1
+                    if chosen_mode == "burst_cloth_swap":
+                        board_swap_rescued_cnt += 1
+
+    return {
+        "total_photos": len(photos),
+        "total_bursts": total_bursts,
+        "ai_inferred_frames": ai_inferred_frames,
+        "face_direct_matched": face_direct_cnt,
+        "burst_propagated": burst_prop_cnt,
+        "clothing_fallback_matched": board_cloth_match_cnt,
+        "board_cloth_matched": board_cloth_match_cnt,
+        "board_swap_rescued": board_swap_rescued_cnt,
+    }

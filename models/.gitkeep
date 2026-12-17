@@ -1,0 +1,5 @@
+# 本地离线 ONNX 模型存放目录
+# 首次运行程序时会自动下载以下轻量模型至此目录：
+# - face_detection_yunet_2023mar.onnx
+# - face_recognition_sface_2021dec.onnx
+# - yolov8n.onnx

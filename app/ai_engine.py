@@ -22,6 +22,7 @@ import onnxruntime as ort
 
 from app.database import append_student_embeddings, get_conn, upsert_photo_tag
 from app.paths import AVATARS_DIR, MODELS_DIR, THUMBS_DIR, ensure_runtime_dirs, resolve_model_path
+from app.scenes import get_scene_profile
 
 YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
 SFACE_FILENAME = "face_recognition_sface_2021dec.onnx"
@@ -231,17 +232,20 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
 # ==================== YOLOv8n 人体 + 冲浪板/滑板联合检测 ====================
 
 
-def detect_persons_and_boards(img_bgr: np.ndarray) -> dict[str, list[dict[str, Any]]]:
+def detect_persons_and_boards(img_bgr: np.ndarray, scene_type: str = "surf") -> dict[str, list[dict[str, Any]]]:
     """
     使用本地 YOLOv8n ONNX 同时检测画面中的：
-    - persons: COCO class 0 (冲浪者人体)
-    - boards: COCO class 37 (surfboard 冲浪板) 与 class 36 (skateboard 滑板)
-    纯 CPU 单张耗时约 18~30ms。
+    - persons: COCO class 0 (运动/舞蹈人物主体)
+    - boards: 按场景动态路由器械类别（冲浪板 / 单双板滑雪板 / 滑板 / 球拍球类 / 夏令营背包；室内舞蹈自动关闭防误检木地板！）
     """
     _, _, yolo_sess = _get_models()
     h, w = img_bgr.shape[:2]
     if h < 32 or w < 32:
         return {"persons": [], "boards": []}
+
+    profile = get_scene_profile(scene_type)
+    equip_classes: list[int] = profile["coco_equip_classes"]
+    equip_th: float = float(profile["equip_conf_thresh"])
 
     scale = min(640.0 / w, 640.0 / h)
     nw, nh = int(round(w * scale)), int(round(h * scale))
@@ -259,8 +263,10 @@ def detect_persons_and_boards(img_bgr: np.ndarray) -> dict[str, list[dict[str, A
 
     boxes_xywh = preds[:4, :]  # cx, cy, bw, bh
     person_scores = preds[4 + 0, :]
-    # 同时兼容 COCO surfboard(37) 与 skateboard(36)
-    board_scores = np.maximum(preds[4 + 37, :], preds[4 + 36, :])
+    if equip_classes:
+        board_scores = np.max(np.stack([preds[4 + cid, :] for cid in equip_classes], axis=0), axis=0)
+    else:
+        board_scores = np.zeros_like(person_scores)
 
     def decode_category(scores_arr: np.ndarray, conf_th: float) -> list[dict[str, Any]]:
         mask = scores_arr >= conf_th
@@ -287,11 +293,11 @@ def detect_persons_and_boards(img_bgr: np.ndarray) -> dict[str, list[dict[str, A
         if not raw_rects:
             return []
         keep = cv2.dnn.NMSBoxes(raw_rects, valid_scores, conf_th, 0.45)
-        out: list[dict[str, Any]] = []
+        prelim: list[dict[str, Any]] = []
         if len(keep) > 0:
             for k in np.array(keep).ravel():
                 bx, by, bw_i, bh_i = raw_rects[int(k)]
-                out.append(
+                prelim.append(
                     {
                         "bbox": [bx, by, bw_i, bh_i],
                         "bbox_norm": [
@@ -303,12 +309,33 @@ def detect_persons_and_boards(img_bgr: np.ndarray) -> dict[str, list[dict[str, A
                         "score": round(valid_scores[int(k)], 4),
                     }
                 )
+        prelim.sort(key=lambda d: d["score"], reverse=True)
+
+        # 包含抑制 (IoMin)：防止同一块长冲浪板被浪花截断时框出“整板 + 半截板头”两个重叠框
+        out: list[dict[str, Any]] = []
+        for cand in prelim:
+            cx1, cy1, cw1, ch1 = cand["bbox"]
+            area1 = max(1, cw1 * ch1)
+            nested = False
+            for kept in out:
+                kx1, ky1, kw1, kh1 = kept["bbox"]
+                area2 = max(1, kw1 * kh1)
+                ix1, iy1 = max(cx1, kx1), max(cy1, ky1)
+                ix2, iy2 = min(cx1 + cw1, kx1 + kw1), min(cy1 + ch1, ky1 + kh1)
+                if ix2 > ix1 and iy2 > iy1:
+                    inter = (ix2 - ix1) * (iy2 - iy1)
+                    if inter / min(area1, area2) >= 0.52:
+                        nested = True
+                        break
+            if not nested:
+                out.append(cand)
+
         out.sort(key=lambda d: d["score"] * ((d["bbox"][2] * d["bbox"][3]) ** 0.25), reverse=True)
-        return out[:10]
+        return out[:8]
 
     return {
-        "persons": decode_category(person_scores, conf_th=0.30),
-        "boards": decode_category(board_scores, conf_th=0.18),
+        "persons": decode_category(person_scores, conf_th=0.32),
+        "boards": decode_category(board_scores, conf_th=equip_th) if equip_classes else [],
     }
 
 
@@ -631,29 +658,33 @@ def save_face_avatar(img_bgr: np.ndarray, bbox: list[int], prefix: str = "face")
     ensure_runtime_dirs()
     h, w = img_bgr.shape[:2]
     fx, fy, fw, fh = bbox
-    cx, cy = fx + 0.5 * fw, fy + 0.48 * fh
-    side = max(fw, fh) * 1.75
+    cx, cy = fx + 0.5 * fw, fy + 0.52 * fh
+    side = max(fw, fh) * 2.15
     x1, y1 = max(0, int(cx - 0.5 * side)), max(0, int(cy - 0.5 * side))
     x2, y2 = min(w, int(cx + 0.5 * side)), min(h, int(cy + 0.5 * side))
     crop = img_bgr[y1:y2, x1:x2]
     if crop.size == 0:
         return ""
-    crop_resized = cv2.resize(crop, (160, 160), interpolation=cv2.INTER_AREA)
+    crop_resized = cv2.resize(crop, (320, 320), interpolation=cv2.INTER_AREA)
     digest = hashlib.md5(crop_resized.tobytes()[:2048]).hexdigest()[:12]
     fname = f"{prefix}_{digest}.jpg"
-    _imwrite_unicode(AVATARS_DIR / fname, crop_resized, quality=88)
+    _imwrite_unicode(AVATARS_DIR / fname, crop_resized, quality=92)
     return fname
 
 
 # ==================== 单图全要素解析（人脸 + 人体防晒服 + 冲浪板颜色） ====================
 
 
-def analyze_single_photo(photo_row: dict[str, Any], force: bool = False) -> dict[str, Any]:
+def analyze_single_photo(
+    photo_row: dict[str, Any],
+    force: bool = False,
+    scene_type: str | None = None,
+) -> dict[str, Any]:
     """
-    提取单张照片中的：
-    1. faces: 所有人脸 128维特征 + 关联的防晒服特征 + 关联的冲浪板颜色特征；
-    2. objects: YOLOv8 检测出的冲浪者人体框与冲浪板框（供前端可视化点选与多目标定位）；
-    3. cloth_vec & board_vec: 画面主冲浪者的防晒服特征与脚下冲浪板颜色特征。
+    按拍摄场景自适应提取单张照片中的：
+    1. faces: 所有人脸 128维特征（舞蹈/球场模式下自动过滤镜面远处倒影与看台背景极小脸）；
+    2. objects: YOLOv8 检测出的人物框与对应场景器械框；
+    3. cloth_vec & board_vec: 主摄人物的穿搭特征与器械/冲浪板/雪板颜色特征。
     """
     if not force and photo_row.get("ai_processed"):
         return {
@@ -662,6 +693,12 @@ def analyze_single_photo(photo_row: dict[str, Any], force: bool = False) -> dict
             "board_vec": json.loads(photo_row.get("board_vec_json") or "[]"),
             "objects": json.loads(photo_row.get("objects_json") or "[]"),
         }
+
+    if not scene_type and photo_row.get("session_id"):
+        with get_conn() as conn:
+            sr = conn.execute("SELECT scene_type FROM sessions WHERE id = ?", (photo_row["session_id"],)).fetchone()
+            scene_type = (sr["scene_type"] if sr else "surf") or "surf"
+    profile = get_scene_profile(scene_type)
 
     thumb_abs = THUMBS_DIR / photo_row["thumb_path"]
     img_bgr = _imread_unicode(thumb_abs)
@@ -672,18 +709,16 @@ def analyze_single_photo(photo_row: dict[str, Any], force: bool = False) -> dict
     h, w = img_bgr.shape[:2]
     ocean_bg_lab = _estimate_ocean_bg_lab(img_bgr)
 
-    # 1. YOLOv8n 检测人体与冲浪板
-    det_objs = detect_persons_and_boards(img_bgr)
+    # 1. YOLOv8n 检测人体与当前场景器械
+    det_objs = detect_persons_and_boards(img_bgr, scene_type=profile["id"])
     persons = det_objs["persons"]
     boards = det_objs["boards"]
 
-    # 为每个检测到的冲浪板预先提取去海水板色向量
     for b in boards:
         bx, by, bw, bh = b["bbox"]
         b_patch = img_bgr[by : by + bh, bx : bx + bw]
         b["board_vec"] = extract_board_color_descriptor(b_patch, ocean_bg_lab=ocean_bg_lab) or []
 
-    # 为每个人体提取防晒服向量，并自动配对脚下/身侧冲浪板
     for p_obj in persons:
         t_patch = _torso_patch_from_person_box(img_bgr, p_obj["bbox"])
         p_obj["cloth_vec"] = extract_clothing_patch_descriptor(t_patch) if t_patch is not None else []
@@ -691,43 +726,62 @@ def analyze_single_photo(photo_row: dict[str, Any], force: bool = False) -> dict
         if paired_b and paired_b.get("board_vec"):
             p_obj["board_vec"] = paired_b["board_vec"]
             p_obj["paired_board_bbox"] = paired_b["bbox"]
-        else:
+        elif profile["use_foot_board_fallback"]:
             fb_vec, fb_box = _extract_foot_zone_board_vec(img_bgr, p_obj["bbox"], ocean_bg_lab)
             p_obj["board_vec"] = fb_vec or []
             if fb_box:
                 p_obj["paired_board_bbox"] = fb_box
+        else:
+            p_obj["board_vec"] = []
 
-    # 2. YuNet + SFace 人脸检测与特征提取，并与对应人体+冲浪板空间关联
+    # 2. YuNet + SFace 人脸检测与特征提取（含舞蹈室镜面倒影 / 球场看台背景小脸过滤！）
     faces_out: list[dict[str, Any]] = []
+    min_fg_ratio = float(profile.get("foreground_min_face_area_ratio") or 0.0)
     with _ENGINE_LOCK:
         detector.setInputSize((w, h))
         _, raw_faces = detector.detect(img_bgr)
 
         if raw_faces is not None and len(raw_faces) > 0:
+            max_face_area = max(float(rf[2] * rf[3]) for rf in raw_faces)
             order = sorted(
                 range(len(raw_faces)),
                 key=lambda i: float(raw_faces[i][2] * raw_faces[i][3]) * float(raw_faces[i][-1]),
                 reverse=True,
             )
+            used_person_indices: set[int] = set()
             for idx in order[:8]:
                 f_row = raw_faces[idx]
                 fx, fy, fw, fh = int(max(0, f_row[0])), int(max(0, f_row[1])), int(f_row[2]), int(f_row[3])
                 det_score = float(f_row[-1])
-                if fw < 18 or fh < 18:
+                if fw < 20 or fh < 20:
                     continue
-                aligned = recognizer.alignCrop(img_bgr, f_row)
-                feat = l2_normalize(recognizer.feature(aligned).ravel().astype(np.float32))
+                # 舞蹈镜子倒影与赛场背景围观小脸过滤：面积显著小于前景主摄人物且非超近景高置信度时忽略
+                if min_fg_ratio > 0 and max_face_area > 0 and (fw * fh) < (min_fg_ratio * max_face_area) and det_score < 0.91:
+                    continue
 
                 bbox = [fx, fy, fw, fh]
                 fcx, fcy = fx + 0.5 * fw, fy + 0.5 * fh
 
-                # 查找包含此人脸的 YOLOv8 人体框，以便直接拿到该人脚下的冲浪板！
+                # 查找包含此人脸的 YOLOv8 人体框（每个人体最多绑定一张主脸，过滤海浪反光假脸！）
                 matched_person = None
-                for p_obj in persons:
+                matched_p_idx = -1
+                for p_idx, p_obj in enumerate(persons):
                     px, py, pw, ph = p_obj["bbox"]
                     if (px - 0.2 * pw <= fcx <= px + 1.2 * pw) and (py - 0.2 * ph <= fcy <= py + 0.55 * ph):
                         matched_person = p_obj
+                        matched_p_idx = p_idx
                         break
+
+                # 若画面已检出明确人体，而此低分小脸既不在任何人体头部区域、或同一人体身上重复检出第二张假脸，则剔除
+                if matched_p_idx != -1:
+                    if matched_p_idx in used_person_indices and det_score < 0.85:
+                        continue
+                    used_person_indices.add(matched_p_idx)
+                elif persons and det_score < 0.78:
+                    continue
+
+                aligned = recognizer.alignCrop(img_bgr, f_row)
+                feat = l2_normalize(recognizer.feature(aligned).ravel().astype(np.float32))
 
                 torso_patch = _torso_patch_below_face(img_bgr, bbox)
                 torso_vec = extract_clothing_patch_descriptor(torso_patch) if torso_patch is not None else None
@@ -866,6 +920,13 @@ def bind_anchor_photo_to_student(
         avatar_rel=avatar_name,
     )
 
+    person_cnt = sum(1 for o in (analysis.get("objects") or []) if o.get("type") == "person")
+    is_single_person_photo = len(faces) <= 1 and person_cnt <= 1
+    if is_single_person_photo:
+        # 单人照片绑定代表照时，清空此前残留的旧识别标签，绝不叠出“1个人挂2个名字”
+        with get_conn() as conn:
+            conn.execute("DELETE FROM photo_tags WHERE photo_id = ?", (photo_id,))
+
     upsert_photo_tag(
         session_id=session_id,
         photo_id=photo_id,
@@ -873,23 +934,32 @@ def bind_anchor_photo_to_student(
         confidence=1.0,
         source="manual",
         needs_review=0,
+        replace_existing_auto=True,
     )
 
     propagated = 0
-    if propagate_burst and len(faces) <= 1 and photo.get("burst_id"):
+    if propagate_burst and is_single_person_photo and photo.get("burst_id"):
         with get_conn() as conn:
             siblings = conn.execute(
-                "SELECT id FROM photos WHERE session_id = ? AND burst_id = ? AND id != ?",
+                "SELECT id, faces_json, objects_json FROM photos WHERE session_id = ? AND burst_id = ? AND id != ?",
                 (session_id, photo["burst_id"], photo_id),
             ).fetchall()
         for sib in siblings:
+            sib_id = int(sib["id"])
+            sib_faces = json.loads(sib["faces_json"] or "[]")
+            sib_objs = json.loads(sib["objects_json"] or "[]")
+            sib_persons = sum(1 for o in sib_objs if o.get("type") == "person")
+            if len(sib_faces) <= 1 and sib_persons <= 1:
+                with get_conn() as conn:
+                    conn.execute("DELETE FROM photo_tags WHERE photo_id = ? AND source != 'manual'", (sib_id,))
             upsert_photo_tag(
                 session_id=session_id,
-                photo_id=int(sib["id"]),
+                photo_id=sib_id,
                 student_id=student_id,
                 confidence=0.98,
                 source="burst_manual",
                 needs_review=0,
+                replace_existing_auto=True,
             )
             propagated += 1
 
@@ -1064,6 +1134,8 @@ def auto_classify_session(
     _get_models(progress_cb=lambda msg: progress_cb(0, 100, msg) if progress_cb else None)
 
     with get_conn() as conn:
+        sess_row = conn.execute("SELECT scene_type FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        session_scene = (sess_row["scene_type"] if sess_row else "surf") or "surf"
         students_raw = [
             dict(r)
             for r in conn.execute("SELECT * FROM students WHERE session_id = ?", (session_id,)).fetchall()
@@ -1218,7 +1290,14 @@ def auto_classify_session(
 
         burst_high_students: dict[int, float] = {}
         burst_low_students: dict[int, float] = {}
+        frame_direct_matches: dict[int, dict[int, float]] = {}
         analyzed_cache: dict[int, dict[str, Any]] = {}
+
+        def get_frame_person_cap(res_obj: dict[str, Any]) -> int:
+            """严格按检测到的【人数/人脸数】限制单张照片最多归属人数（绝不把多块冲浪板当成多个人！）。"""
+            p_cnt = sum(1 for o in (res_obj.get("objects") or []) if o.get("type") == "person")
+            f_cnt = len(res_obj.get("faces") or [])
+            return max(1, p_cnt, f_cnt)
 
         def run_on_indices(indices: list[int]) -> None:
             nonlocal ai_inferred_frames, face_direct_cnt
@@ -1226,21 +1305,40 @@ def auto_classify_session(
                 if idx in analyzed_cache:
                     continue
                 p = b_photos[idx]
+                pid_cur = int(p["id"])
                 was_cached = bool(p.get("ai_processed"))
                 res = analyze_single_photo(p)
                 if not was_cached:
                     ai_inferred_frames += 1
                 analyzed_cache[idx] = res
+                frame_direct_matches.setdefault(idx, {})
 
+                # 已被人工确认/绑定的照片绝不再叠加新的 AI 识别标签（杜绝“人工1个 + AI又塞1个”变成2个人）！
+                if pid_cur in manual_photo_ids:
+                    for m_sid in photo_manual_student_counts.get(pid_cur, []):
+                        if m_sid in student_bank:
+                            burst_high_students[m_sid] = max(burst_high_students.get(m_sid, 0.0), 1.0)
+                            frame_direct_matches[idx][m_sid] = 1.0
+                    continue
+
+                person_cap_here = get_frame_person_cap(res)
+                scored_faces_here: list[tuple[float, int, dict[str, Any]]] = []
                 for f in res["faces"]:
                     f_vec = np.array(f["vec"], dtype=np.float32)
                     sid, sim = match_face_vec(f_vec)
-                    if sid is None:
+                    if sid is not None and sim >= FACE_LOW_THRESH:
+                        scored_faces_here.append((sim, sid, f))
+                scored_faces_here.sort(key=lambda x: x[0], reverse=True)
+
+                added_sids_here: set[int] = set()
+                for sim, sid, f in scored_faces_here:
+                    if sid in added_sids_here or len(added_sids_here) >= person_cap_here:
                         continue
+                    added_sids_here.add(sid)
                     if sim >= FACE_HIGH_THRESH:
                         upsert_photo_tag(
                             session_id=session_id,
-                            photo_id=int(p["id"]),
+                            photo_id=pid_cur,
                             student_id=sid,
                             confidence=round(sim, 3),
                             source="face",
@@ -1248,9 +1346,9 @@ def auto_classify_session(
                         )
                         face_direct_cnt += 1
                         burst_high_students[sid] = max(burst_high_students.get(sid, 0.0), sim)
+                        frame_direct_matches[idx][sid] = max(frame_direct_matches[idx].get(sid, 0.0), sim)
                         student_bank[sid]["timestamps"].append(float(p["capture_ts"]))
 
-                        # 跨帧自学习（带精确时间戳！）：记录该时刻他穿着什么防晒服、踩着哪块冲浪板，自动适应中途换板！
                         c_arr_learned: np.ndarray | None = None
                         b_arr_learned: np.ndarray | None = None
                         if f.get("cloth_vec"):
@@ -1279,7 +1377,7 @@ def auto_classify_session(
                     elif sim >= FACE_LOW_THRESH:
                         upsert_photo_tag(
                             session_id=session_id,
-                            photo_id=int(p["id"]),
+                            photo_id=pid_cur,
                             student_id=sid,
                             confidence=round(sim, 3),
                             source="face_low",
@@ -1287,6 +1385,7 @@ def auto_classify_session(
                         )
                         face_direct_cnt += 1
                         burst_low_students[sid] = max(burst_low_students.get(sid, 0.0), sim)
+                        frame_direct_matches[idx][sid] = max(frame_direct_matches[idx].get(sid, 0.0), sim)
 
         run_on_indices(inspect_indices)
 
@@ -1295,8 +1394,13 @@ def auto_classify_session(
             if more_indices:
                 run_on_indices(more_indices)
 
+        # 若一组连拍内检出了 >=2 个不同学员（例如镜头快速平移换人，或部分帧有2人、部分帧只有1人），补测组内其余帧的人数上限，杜绝把单人照判成2个人！
+        if len(burst_high_students) >= 2 and n <= 16:
+            rem_indices = [i for i in range(n) if i not in analyzed_cache]
+            if rem_indices:
+                run_on_indices(rem_indices)
+
         if burst_high_students:
-            # 若本组连拍仅属于单一学员，把本组其他已解析帧的带时间戳冲浪板快照也吸纳进他的时序轨迹库
             if len(burst_high_students) == 1:
                 only_sid = next(iter(burst_high_students.keys()))
                 for c_idx, cached_res in analyzed_cache.items():
@@ -1316,34 +1420,66 @@ def auto_classify_session(
                                 }
                             )
 
+            matched_frame_indices = [fi for fi, mp in frame_direct_matches.items() if mp]
+
             for idx, p in enumerate(b_photos):
                 pid = int(p["id"])
                 if pid in manual_photo_ids:
                     continue
-                for sid, best_sim in burst_high_students.items():
-                    already_direct = False
-                    if idx in analyzed_cache:
-                        for f in analyzed_cache[idx]["faces"]:
-                            m_sid, m_sim = match_face_vec(np.array(f["vec"], dtype=np.float32))
-                            if m_sid == sid and m_sim >= FACE_LOW_THRESH:
-                                already_direct = True
-                                break
-                    if not already_direct:
-                        upsert_photo_tag(
-                            session_id=session_id,
-                            photo_id=pid,
-                            student_id=sid,
-                            confidence=round(best_sim * 0.96, 3),
-                            source="burst_face",
-                            needs_review=0,
-                        )
-                        burst_prop_cnt += 1
+                direct_on_frame = frame_direct_matches.get(idx, {})
+                person_cap = get_frame_person_cap(analyzed_cache[idx]) if idx in analyzed_cache else 1
+                # 若本张图已经直接认出的人数达到了画面真实人数上限（例如画面只有1个人，就算旁边飘着2块冲浪板！），绝不再从连拍里硬塞第2个人！
+                if len(direct_on_frame) >= person_cap:
+                    continue
+
+                # 按时间最近邻挑出本组最靠近当前帧的已识别人物，且最多不超过 person_cap 人
+                if matched_frame_indices:
+                    nearest_fi = min(matched_frame_indices, key=lambda fi: abs(fi - idx))
+                    candidate_pairs = sorted(
+                        frame_direct_matches[nearest_fi].items(), key=lambda kv: kv[1], reverse=True
+                    )
+                else:
+                    candidate_pairs = sorted(burst_high_students.items(), key=lambda kv: kv[1], reverse=True)
+
+                slots_left = person_cap - len(direct_on_frame)
+                for sid, best_sim in candidate_pairs:
+                    if slots_left <= 0:
+                        break
+                    if sid in direct_on_frame:
+                        continue
+                    upsert_photo_tag(
+                        session_id=session_id,
+                        photo_id=pid,
+                        student_id=sid,
+                        confidence=round(best_sim * 0.96, 3),
+                        source="burst_face",
+                        needs_review=0,
+                    )
+                    burst_prop_cnt += 1
+                    slots_left -= 1
         elif burst_low_students:
-            for p in b_photos:
+            matched_frame_indices = [fi for fi, mp in frame_direct_matches.items() if mp]
+            for idx, p in enumerate(b_photos):
                 pid = int(p["id"])
                 if pid in manual_photo_ids:
                     continue
-                for sid, best_sim in burst_low_students.items():
+                direct_on_frame = frame_direct_matches.get(idx, {})
+                person_cap = get_frame_person_cap(analyzed_cache[idx]) if idx in analyzed_cache else 1
+                if len(direct_on_frame) >= person_cap:
+                    continue
+                if matched_frame_indices:
+                    nearest_fi = min(matched_frame_indices, key=lambda fi: abs(fi - idx))
+                    candidate_pairs = sorted(
+                        frame_direct_matches[nearest_fi].items(), key=lambda kv: kv[1], reverse=True
+                    )
+                else:
+                    candidate_pairs = sorted(burst_low_students.items(), key=lambda kv: kv[1], reverse=True)
+                slots_left = person_cap - len(direct_on_frame)
+                for sid, best_sim in candidate_pairs:
+                    if slots_left <= 0:
+                        break
+                    if sid in direct_on_frame:
+                        continue
                     upsert_photo_tag(
                         session_id=session_id,
                         photo_id=pid,
@@ -1353,6 +1489,7 @@ def auto_classify_session(
                         needs_review=1,
                     )
                     burst_prop_cnt += 1
+                    slots_left -= 1
         else:
             rep_results = [analyzed_cache[i] for i in sorted(analyzed_cache.keys())]
             unmatched_bursts.append((bid, b_photos, rep_results))
@@ -1440,15 +1577,19 @@ def auto_classify_session(
                 if has_cloth_match:
                     pure_cloth_ranking.append((c_sim + time_adj, sid))
 
-                if has_board_match and has_cloth_match:
-                    # 通道 A：当前时段板色 (55%) + 防晒服/下装 (45%) 协同吻合
-                    fused = 0.55 * b_sim + 0.45 * c_sim + time_adj
+                scene_prof = get_scene_profile(session_scene)
+                ew = float(scene_prof["equip_weight"])
+                cw = float(scene_prof["cloth_weight"])
+
+                if has_board_match and has_cloth_match and ew > 0:
+                    # 通道 A：按场景自适应分配【器械/板色权重 + 服装穿搭权重】
+                    fused = ew * b_sim + cw * c_sim + time_adj
                     mode = "burst_board_cloth"
-                elif has_board_match:
+                elif has_board_match and ew > 0:
                     fused = b_sim + time_adj
                     mode = "burst_board"
                 else:
-                    fused = c_sim * 0.94 + time_adj
+                    fused = c_sim * (0.98 if ew == 0 else 0.94) + time_adj
                     mode = "burst_cloth"
 
                 candidates_scored.append((fused, sid, mode))

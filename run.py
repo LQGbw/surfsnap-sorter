@@ -70,7 +70,7 @@ def main() -> None:
     print(f"  本地工作台地址: {url}")
     print(f"  离线模型状态: {'已就绪 (100%离线可用)' if model_status['ready'] else '首次使用将自动下载'}")
     print("  提示: 请保持本服务运行，关闭窗口即可退出程序。")
-    print("=" * 60)
+    print("=" * 60, flush=True)
 
     if os.environ.get("SURF_NO_BROWSER") != "1":
         threading.Thread(target=launch_desktop_ui, args=(url,), daemon=True).start()

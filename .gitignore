@@ -5,9 +5,16 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# 本地运行时数据库、缩略图缓存与导出照片
+# 本地运行时数据库、缩略图缓存、API配置与导出照片
 data/
 exports/
+
+# 本地实拍测试相册目录与相机原片（防止误传客户隐私照片）
+4.9*/
+samples/
+test_photos/
+*.ARW
+*.arw
 
 # ONNX 权重文件（首次运行会自动下载至 models/，避免仓库体积膨胀）
 models/*.onnx

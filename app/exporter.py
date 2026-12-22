@@ -16,6 +16,7 @@ from PIL import Image, ImageOps
 
 from app.database import get_conn
 from app.paths import DEFAULT_EXPORT_DIR, THUMBS_DIR, ensure_runtime_dirs
+from app.scenes import get_scene_profile
 from app.sd_scanner import _apply_tiff_orientation, _extract_tiff_preview_and_exif
 
 
@@ -238,8 +239,10 @@ def export_session_packages(
             (session_id,),
         ).fetchall()
 
+    scene_prof = get_scene_profile(sess["scene_type"] if "scene_type" in sess.keys() else "surf")
+    scene_title = scene_prof["short_title"]
     date_prefix = sanitize_filename(sess["session_date"] or datetime.now().strftime("%Y-%m-%d"))
-    batch_folder_name = f"{date_prefix}_冲浪课程照片分发"
+    batch_folder_name = f"{date_prefix}_{scene_title}照片分发"
     export_root = base_dir / batch_folder_name
     if export_root.exists():
         ts_suffix = datetime.now().strftime("%H%M%S")

@@ -24,13 +24,36 @@ from app.ai_engine import (
     bind_anchor_photo_to_student,
     check_models_ready,
 )
-from app.database import append_student_embeddings, get_conn, init_db, upsert_photo_tag
+from app.benchmark import (
+    create_benchmark_from_session,
+    init_benchmark_tables,
+    list_benchmarks_and_runs,
+    run_benchmark_round,
+    run_parameter_sweep,
+)
+from app.cloud_ai import (
+    get_public_cloud_config,
+    run_cloud_vision_enhance,
+    save_cloud_config,
+    test_cloud_connection,
+)
+from app.database import (
+    append_student_embeddings,
+    get_conn,
+    get_undo_info,
+    init_db,
+    restore_last_undo,
+    save_undo_snapshot,
+    upsert_photo_tag,
+)
 from app.exporter import detect_baidu_netdisk_dirs, export_session_packages
 from app.paths import AVATARS_DIR, STATIC_DIR, THUMBS_DIR, ensure_runtime_dirs
+from app.scenes import get_scene_profile, infer_is_staff_by_name, list_scene_profiles
 from app.sd_scanner import list_camera_drives, regroup_bursts, scan_folder_into_session
 
 ensure_runtime_dirs()
 init_db()
+init_benchmark_tables()
 
 app = FastAPI(title="冲浪课程智能人像分片助手", version="1.0.0")
 
@@ -109,6 +132,13 @@ class ScanRequest(BaseModel):
     session_name: str = ""
     date_filter: str = ""
     burst_gap_sec: float = 2.5
+    scene_type: str = "surf"
+    min_target_photos: int = 15
+
+
+class SessionSettingsUpdateRequest(BaseModel):
+    scene_type: str | None = None
+    min_target_photos: int | None = None
 
 
 class BurstGapRequest(BaseModel):
@@ -127,6 +157,7 @@ class StudentCreateRequest(BaseModel):
     class_id: int | None = None
     note: str = ""
     board_color: str = ""
+    is_staff: bool | None = None
 
 
 class StudentUpdateRequest(BaseModel):
@@ -134,11 +165,27 @@ class StudentUpdateRequest(BaseModel):
     class_id: int | None = -1  # -1 表示不修改，None 表示移出课堂
     note: str | None = None
     board_color: str | None = None
+    is_staff: bool | None = None
 
 
 class StudentMergeRequest(BaseModel):
     source_student_id: int
     target_student_id: int
+
+
+class BatchStudentMergeRequest(BaseModel):
+    target_student_id: int
+    source_student_ids: list[int]
+    new_name: str = ""
+    class_id: int | None = -1
+
+
+class SplitBurstRequest(BaseModel):
+    photo_id: int
+
+
+class MergeBurstsRequest(BaseModel):
+    burst_ids: list[int]
 
 
 class BindAnchorRequest(BaseModel):
@@ -165,7 +212,8 @@ class ClusterRequest(BaseModel):
 class BatchAssignRequest(BaseModel):
     photo_ids: list[int]
     student_id: int | None = None
-    mode: str = "replace"  # 'replace' (移至该学员) | 'add' (合照追加该学员) | 'remove' (从该学员移除) | 'clear' (清空归未识别) | 'confirm' (确认待核对)
+    student_ids: list[int] = []
+    mode: str = "replace"  # 'set_exact' | 'replace' | 'add' | 'remove' | 'clear' | 'confirm'
     apply_whole_burst: bool = False
 
 
@@ -194,6 +242,14 @@ def serve_index() -> FileResponse:
     return FileResponse(str(index_file))
 
 
+@app.get("/benchmark")
+def serve_benchmark_page() -> FileResponse:
+    bench_file = STATIC_DIR / "benchmark.html"
+    if not bench_file.exists():
+        raise HTTPException(status_code=404, detail="评测看板页面未找到")
+    return FileResponse(str(bench_file))
+
+
 @app.get("/api/system/info")
 def api_system_info() -> dict[str, Any]:
     with get_conn() as conn:
@@ -205,6 +261,8 @@ def api_system_info() -> dict[str, Any]:
         "camera_drives": list_camera_drives(),
         "baidu_dirs": detect_baidu_netdisk_dirs(),
         "models": check_models_ready(),
+        "cloud_configured": bool(get_public_cloud_config().get("has_key")),
+        "scenes": list_scene_profiles(),
         "board_presets": [
             {"key": k, "label": v["label"]} for k, v in BOARD_COLOR_PRESETS.items()
         ],
@@ -279,6 +337,8 @@ def api_start_scan(req: ScanRequest) -> dict[str, str]:
             session_name=req.session_name.strip(),
             date_filter=req.date_filter.strip(),
             burst_gap_sec=req.burst_gap_sec,
+            scene_type=req.scene_type.strip() or "surf",
+            min_target_photos=req.min_target_photos,
             progress_cb=progress_cb,
         )
 
@@ -325,9 +385,19 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
             ).fetchall()
         ]
 
+    photo_thumb_map = {int(p["id"]): (p["thumb_path"], p["stem"]) for p in photos_raw}
     tags_by_photo: dict[int, list[dict[str, Any]]] = {}
     count_by_student: dict[int, int] = {}
     review_by_student: dict[int, int] = {}
+    student_tag_candidates: dict[int, list[tuple[int, float, int, str, str]]] = {}
+
+    source_priority = {
+        "manual": 5,
+        "face": 4,
+        "burst_manual": 3,
+        "burst_face": 2,
+        "face_low": 2,
+    }
 
     for t in tags_raw:
         pid = int(t["photo_id"])
@@ -343,7 +413,20 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
         count_by_student[sid] = count_by_student.get(sid, 0) + 1
         if t["needs_review"]:
             review_by_student[sid] = review_by_student.get(sid, 0) + 1
+        if pid in photo_thumb_map:
+            t_path, p_stem = photo_thumb_map[pid]
+            prio = source_priority.get(t["source"], 1)
+            student_tag_candidates.setdefault(sid, []).append(
+                (prio, float(t["confidence"]), pid, f"/thumbs/{t_path}", p_stem)
+            )
 
+    sess_dict = dict(sess)
+    scene_prof = get_scene_profile(sess_dict.get("scene_type"))
+    min_target = max(1, int(sess_dict.get("min_target_photos") or scene_prof["default_target_photos"]))
+    sess_dict["scene_type"] = scene_prof["id"]
+    sess_dict["min_target_photos"] = min_target
+
+    low_photo_students_cnt = 0
     students = []
     for s in students_raw:
         sid = int(s["id"])
@@ -352,6 +435,22 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
         b_cnt = len(json.loads(s.get("board_embeddings_json") or "[]"))
         b_col = s.get("board_color") or ""
         b_label = BOARD_COLOR_PRESETS[b_col]["label"] if b_col in BOARD_COLOR_PRESETS else ""
+
+        cands = student_tag_candidates.get(sid, [])
+        cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        best_photo_id = cands[0][2] if cands else None
+        best_photo_url = cands[0][3] if cands else ""
+        sample_photos = [
+            {"id": c[2], "thumb_url": c[3], "stem": c[4]}
+            for c in cands[:6]
+        ]
+
+        p_cnt = count_by_student.get(sid, 0)
+        is_staff_flag = bool(s.get("is_staff")) or bool(infer_is_staff_by_name(s["name"]))
+        is_low = (not is_staff_flag) and (p_cnt < min_target)
+        if is_low:
+            low_photo_students_cnt += 1
+
         students.append(
             {
                 "id": sid,
@@ -360,11 +459,17 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
                 "note": s["note"],
                 "board_color": b_col,
                 "board_color_label": b_label,
+                "is_staff": is_staff_flag,
+                "is_low_photo": is_low,
+                "shortfall": max(0, min_target - p_cnt) if not is_staff_flag else 0,
                 "avatar_url": f"/avatars/{s['avatar_path']}" if s["avatar_path"] else "",
+                "best_photo_id": best_photo_id,
+                "best_photo_url": best_photo_url,
+                "sample_photos": sample_photos,
                 "face_proto_count": f_cnt,
                 "cloth_proto_count": c_cnt,
                 "board_proto_count": b_cnt + (1 if b_col in BOARD_COLOR_PRESETS else 0),
-                "photo_count": count_by_student.get(sid, 0),
+                "photo_count": p_cnt,
                 "review_count": review_by_student.get(sid, 0),
             }
         )
@@ -399,17 +504,56 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
         )
 
     return {
-        "session": dict(sess),
+        "session": sess_dict,
+        "scene_profile": scene_prof,
         "classes": classes,
         "students": students,
         "photos": photos_out,
+        "undo": get_undo_info(session_id),
         "stats": {
             "total_photos": len(photos_out),
             "assigned_photos": len(photos_out) - unassigned_cnt,
             "unassigned_photos": unassigned_cnt,
             "needs_review_photos": review_total_cnt,
+            "low_photo_students": low_photo_students_cnt,
+            "min_target_photos": min_target,
         },
     }
+
+
+@app.put("/api/sessions/{session_id}/settings")
+def api_update_session_settings(session_id: int, req: SessionSettingsUpdateRequest) -> dict[str, Any]:
+    """动态切换当前批次的拍摄场景模式（如冲浪/滑雪/舞蹈/运动/夏令营）或调整单人防漏拍达标张数线。"""
+    with get_conn() as conn:
+        sess = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not sess:
+            raise HTTPException(status_code=404, detail="批次不存在")
+
+        old_scene = sess["scene_type"] if "scene_type" in sess.keys() else "surf"
+        new_scene = get_scene_profile(req.scene_type)["id"] if req.scene_type else old_scene
+        new_target = (
+            max(1, min(500, int(req.min_target_photos)))
+            if req.min_target_photos is not None
+            else int(sess["min_target_photos"] or 15)
+        )
+
+        conn.execute(
+            "UPDATE sessions SET scene_type = ?, min_target_photos = ? WHERE id = ?",
+            (new_scene, new_target, session_id),
+        )
+        # 若切换了拍摄场景模式，重置单图物体缓存以便下次分拣按新场景器械与镜面过滤规则重算
+        if new_scene != old_scene:
+            conn.execute("UPDATE photos SET ai_processed = 0 WHERE session_id = ?", (session_id,))
+
+    return {"scene_type": new_scene, "min_target_photos": new_target, "scene_changed": new_scene != old_scene}
+
+
+@app.post("/api/sessions/{session_id}/undo")
+def api_undo_last_action(session_id: int) -> dict[str, Any]:
+    res = restore_last_undo(session_id)
+    if not res.get("undone"):
+        raise HTTPException(status_code=400, detail=res.get("message", "没有可撤销的操作"))
+    return res
 
 
 @app.delete("/api/sessions/{session_id}")
@@ -421,9 +565,86 @@ def api_delete_session(session_id: int) -> dict[str, bool]:
 
 @app.post("/api/sessions/{session_id}/regroup-bursts")
 def api_regroup_bursts(session_id: int, req: BurstGapRequest) -> dict[str, Any]:
+    save_undo_snapshot(session_id, f"按 {req.burst_gap_sec}s 重新切分连拍")
     gap = max(0.3, min(30.0, req.burst_gap_sec))
     cnt = regroup_bursts(session_id, burst_gap_sec=gap)
     return {"burst_count": cnt, "burst_gap_sec": gap}
+
+
+def _renumber_session_bursts(conn: Any, session_id: int) -> int:
+    """按时间顺序重新整理连拍编号、组内序号与组大小，确保手动拆分/合并连拍后序号连续整洁。"""
+    rows = conn.execute(
+        "SELECT id, burst_id FROM photos WHERE session_id = ? ORDER BY capture_ts ASC, stem ASC",
+        (session_id,),
+    ).fetchall()
+    if not rows:
+        return 0
+    groups: list[list[int]] = []
+    cur_bid = rows[0]["burst_id"]
+    cur_grp: list[int] = []
+    for r in rows:
+        if r["burst_id"] != cur_bid:
+            groups.append(cur_grp)
+            cur_bid = r["burst_id"]
+            cur_grp = [int(r["id"])]
+        else:
+            cur_grp.append(int(r["id"]))
+    if cur_grp:
+        groups.append(cur_grp)
+
+    updates = []
+    for new_bid, pids in enumerate(groups, start=1):
+        bsize = len(pids)
+        for idx_in, pid in enumerate(pids):
+            updates.append((new_bid, idx_in, bsize, pid))
+    conn.executemany(
+        "UPDATE photos SET burst_id = ?, burst_index = ?, burst_size = ? WHERE id = ?",
+        updates,
+    )
+    conn.execute("UPDATE sessions SET burst_count = ? WHERE id = ?", (len(groups), session_id))
+    return len(groups)
+
+
+@app.post("/api/sessions/{session_id}/split-burst")
+def api_split_burst(session_id: int, req: SplitBurstRequest) -> dict[str, Any]:
+    """当一组连拍里实际拍到了两个人（例如镜头平移连拍）时，从指定照片处手动拆成两个独立连拍组！"""
+    with get_conn() as conn:
+        target = conn.execute(
+            "SELECT id, burst_id, burst_index FROM photos WHERE id = ? AND session_id = ?",
+            (req.photo_id, session_id),
+        ).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="照片不存在")
+        if int(target["burst_index"]) == 0:
+            return {"split": False, "message": "该照片已是本组连拍的第 1 张"}
+
+    save_undo_snapshot(session_id, "拆分连拍组")
+    with get_conn() as conn:
+        old_bid = int(target["burst_id"])
+        temp_bid = -int(req.photo_id)
+        conn.execute(
+            "UPDATE photos SET burst_id = ? WHERE session_id = ? AND burst_id = ? AND burst_index >= ?",
+            (temp_bid, session_id, old_bid, int(target["burst_index"])),
+        )
+        total_bursts = _renumber_session_bursts(conn, session_id)
+    return {"split": True, "burst_count": total_bursts}
+
+
+@app.post("/api/sessions/{session_id}/merge-bursts")
+def api_merge_bursts(session_id: int, req: MergeBurstsRequest) -> dict[str, Any]:
+    """将两个或多个被拆散的连拍组合并为同一组。"""
+    if len(req.burst_ids) < 2:
+        return {"merged": False}
+    save_undo_snapshot(session_id, "合并连拍组")
+    keep_bid = min(req.burst_ids)
+    ph = ",".join("?" for _ in req.burst_ids)
+    with get_conn() as conn:
+        conn.execute(
+            f"UPDATE photos SET burst_id = ? WHERE session_id = ? AND burst_id IN ({ph})",
+            [keep_bid, session_id, *req.burst_ids],
+        )
+        total_bursts = _renumber_session_bursts(conn, session_id)
+    return {"merged": True, "burst_count": total_bursts}
 
 
 # ==================== 课堂与学员管理 ====================
@@ -462,6 +683,10 @@ def api_update_class(class_id: int, req: ClassCreateRequest) -> dict[str, Any]:
 @app.delete("/api/classes/{class_id}")
 def api_delete_class(class_id: int) -> dict[str, bool]:
     with get_conn() as conn:
+        row = conn.execute("SELECT session_id, name FROM classes WHERE id = ?", (class_id,)).fetchone()
+    if row:
+        save_undo_snapshot(int(row["session_id"]), f"删除课堂 {row['name']}")
+    with get_conn() as conn:
         conn.execute("DELETE FROM classes WHERE id = ?", (class_id,))
     return {"ok": True}
 
@@ -469,12 +694,13 @@ def api_delete_class(class_id: int) -> dict[str, bool]:
 @app.post("/api/sessions/{session_id}/students")
 def api_create_student(session_id: int, req: StudentCreateRequest) -> dict[str, Any]:
     if not req.name.strip():
-        raise HTTPException(status_code=400, detail="请输入学员姓名")
+        raise HTTPException(status_code=400, detail="请输入姓名")
+    staff_val = int(req.is_staff) if req.is_staff is not None else infer_is_staff_by_name(req.name)
     with get_conn() as conn:
         cur = conn.execute(
             """
-            INSERT INTO students (session_id, class_id, name, note, board_color, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO students (session_id, class_id, name, note, board_color, is_staff, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -482,6 +708,7 @@ def api_create_student(session_id: int, req: StudentCreateRequest) -> dict[str, 
                 req.name.strip(),
                 req.note.strip(),
                 req.board_color.strip(),
+                staff_val,
                 time.time(),
             ),
         )
@@ -495,14 +722,22 @@ def api_update_student(student_id: int, req: StudentUpdateRequest) -> dict[str, 
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail="学员不存在")
+            raise HTTPException(status_code=404, detail="人物不存在")
+    save_undo_snapshot(int(row["session_id"]), f"修改人物 {row['name']}")
+    with get_conn() as conn:
         new_name = req.name.strip() if (req.name is not None and req.name.strip()) else row["name"]
         new_cls = row["class_id"] if req.class_id == -1 else req.class_id
         new_note = req.note.strip() if req.note is not None else row["note"]
         new_bcol = req.board_color.strip() if req.board_color is not None else (row["board_color"] or "")
+        if req.is_staff is not None:
+            new_staff = int(bool(req.is_staff))
+        elif req.name is not None and infer_is_staff_by_name(new_name):
+            new_staff = 1
+        else:
+            new_staff = int(row["is_staff"] if "is_staff" in row.keys() else 0)
         conn.execute(
-            "UPDATE students SET name = ?, class_id = ?, note = ?, board_color = ? WHERE id = ?",
-            (new_name, new_cls, new_note, new_bcol, student_id),
+            "UPDATE students SET name = ?, class_id = ?, note = ?, board_color = ?, is_staff = ? WHERE id = ?",
+            (new_name, new_cls, new_note, new_bcol, new_staff, student_id),
         )
         updated = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
     return dict(updated)
@@ -510,6 +745,10 @@ def api_update_student(student_id: int, req: StudentUpdateRequest) -> dict[str, 
 
 @app.delete("/api/students/{student_id}")
 def api_delete_student(student_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT session_id, name FROM students WHERE id = ?", (student_id,)).fetchone()
+    if row:
+        save_undo_snapshot(int(row["session_id"]), f"删除学员 {row['name']}")
     with get_conn() as conn:
         conn.execute("DELETE FROM students WHERE id = ?", (student_id,))
     return {"ok": True}
@@ -520,6 +759,7 @@ def api_merge_students(session_id: int, req: StudentMergeRequest) -> dict[str, b
     """将自动聚类拆散的两个同人簇一键合并（合并全部特征向量与已归类照片）。"""
     if req.source_student_id == req.target_student_id:
         return {"ok": True}
+    save_undo_snapshot(session_id, "合并重复角色")
     with get_conn() as conn:
         src = conn.execute(
             "SELECT * FROM students WHERE id = ? AND session_id = ?", (req.source_student_id, session_id)
@@ -565,6 +805,78 @@ def api_merge_students(session_id: int, req: StudentMergeRequest) -> dict[str, b
     return {"ok": True}
 
 
+@app.post("/api/sessions/{session_id}/merge-students-batch")
+def api_merge_students_batch(session_id: int, req: BatchStudentMergeRequest) -> dict[str, Any]:
+    """可视化勾选 2 个或多个实为同一人的角色卡片，一键合并照片、人脸/防晒服/板色特征并设置姓名与课堂！"""
+    src_ids = [int(x) for x in req.source_student_ids if int(x) != int(req.target_student_id)]
+    if not src_ids:
+        raise HTTPException(status_code=400, detail="请至少选择两个需要合并的角色")
+
+    save_undo_snapshot(session_id, f"合并 {len(src_ids) + 1} 个重复角色")
+
+    collected_faces: list[list[float]] = []
+    collected_cloths: list[list[float]] = []
+    collected_boards: list[list[float]] = []
+    fallback_avatar = ""
+
+    with get_conn() as conn:
+        dst = conn.execute(
+            "SELECT * FROM students WHERE id = ? AND session_id = ?",
+            (req.target_student_id, session_id),
+        ).fetchone()
+        if not dst:
+            raise HTTPException(status_code=404, detail="目标学员不存在")
+
+        for sid in src_ids:
+            src = conn.execute(
+                "SELECT * FROM students WHERE id = ? AND session_id = ?",
+                (sid, session_id),
+            ).fetchone()
+            if not src:
+                continue
+            if not fallback_avatar and src["avatar_path"]:
+                fallback_avatar = src["avatar_path"]
+            collected_faces.extend(json.loads(src["face_embeddings_json"] or "[]")[:3])
+            collected_cloths.extend(json.loads(src["cloth_embeddings_json"] or "[]")[:3])
+            collected_boards.extend(json.loads(src["board_embeddings_json"] or "[]")[:3])
+
+            src_tags = conn.execute("SELECT * FROM photo_tags WHERE student_id = ?", (sid,)).fetchall()
+            for t in src_tags:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO photo_tags (session_id, photo_id, student_id, confidence, source, needs_review, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        t["photo_id"],
+                        req.target_student_id,
+                        t["confidence"],
+                        t["source"],
+                        t["needs_review"],
+                        time.time(),
+                    ),
+                )
+            conn.execute("DELETE FROM students WHERE id = ?", (sid,))
+
+        final_name = req.new_name.strip() if req.new_name.strip() else dst["name"]
+        final_cls = dst["class_id"] if req.class_id == -1 else req.class_id
+        final_avatar = dst["avatar_path"] or fallback_avatar
+        conn.execute(
+            "UPDATE students SET name = ?, class_id = ?, avatar_path = ? WHERE id = ?",
+            (final_name, final_cls, final_avatar, req.target_student_id),
+        )
+
+    for fv in collected_faces[:6]:
+        append_student_embeddings(req.target_student_id, face_vec=fv)
+    for cv in collected_cloths[:6]:
+        append_student_embeddings(req.target_student_id, cloth_vec=cv)
+    for bv in collected_boards[:6]:
+        append_student_embeddings(req.target_student_id, board_vec=bv)
+
+    return {"ok": True, "merged_count": len(src_ids) + 1, "target_student_id": req.target_student_id}
+
+
 # ==================== 定妆照人脸框选、AI 自动识别与分拣 ====================
 
 
@@ -602,6 +914,7 @@ def api_inspect_photo_faces(photo_id: int) -> dict[str, Any]:
 @app.post("/api/sessions/{session_id}/bind-anchor")
 def api_bind_anchor(session_id: int, req: BindAnchorRequest) -> dict[str, Any]:
     """将照片中的某张脸（或冲浪板+防晒服）绑定给现有学员，或当场新建学员并绑定！"""
+    save_undo_snapshot(session_id, "绑定定妆/代表照")
     student_id = req.student_id
     if not student_id:
         if not req.new_student_name.strip():
@@ -639,6 +952,7 @@ def api_bind_anchor(session_id: int, req: BindAnchorRequest) -> dict[str, Any]:
 
 @app.post("/api/sessions/{session_id}/auto-classify")
 def api_auto_classify(session_id: int, req: ClassifyRequest) -> dict[str, str]:
+    save_undo_snapshot(session_id, "一键智能分拣")
     def task(progress_cb: Any) -> dict[str, Any]:
         return auto_classify_session(
             session_id=session_id,
@@ -654,6 +968,7 @@ def api_auto_classify(session_id: int, req: ClassifyRequest) -> dict[str, str]:
 
 @app.post("/api/sessions/{session_id}/auto-cluster")
 def api_auto_cluster(session_id: int, req: ClusterRequest) -> dict[str, str]:
+    save_undo_snapshot(session_id, "自动发现人物")
     def task(progress_cb: Any) -> dict[str, Any]:
         cluster_res = auto_cluster_unknown_faces(
             session_id=session_id,
@@ -682,6 +997,7 @@ def api_batch_assign_tags(session_id: int, req: BatchAssignRequest) -> dict[str,
     if not req.photo_ids:
         return {"updated": 0}
 
+    save_undo_snapshot(session_id, f"调整照片归属 ({len(req.photo_ids)}张)")
     target_pids = set(req.photo_ids)
     with get_conn() as conn:
         if req.apply_whole_burst:
@@ -698,6 +1014,26 @@ def api_batch_assign_tags(session_id: int, req: BatchAssignRequest) -> dict[str,
                     [session_id, *bids],
                 ).fetchall()
                 target_pids.update(int(r["id"]) for r in sibs)
+
+        if req.mode == "set_exact":
+            ph = ",".join("?" for _ in target_pids)
+            conn.execute(
+                f"DELETE FROM photo_tags WHERE session_id = ? AND photo_id IN ({ph})",
+                [session_id, *target_pids],
+            )
+            now_ts = time.time()
+            unique_sids = list(dict.fromkeys(int(x) for x in req.student_ids))
+            for pid in target_pids:
+                for sid in unique_sids:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO photo_tags
+                        (session_id, photo_id, student_id, confidence, source, needs_review, created_at)
+                        VALUES (?, ?, ?, 1.0, 'manual', 0, ?)
+                        """,
+                        (session_id, pid, sid, now_ts),
+                    )
+            return {"updated": len(target_pids)}
 
         if req.mode == "clear":
             ph = ",".join("?" for _ in target_pids)
@@ -754,6 +1090,7 @@ def api_batch_assign_tags(session_id: int, req: BatchAssignRequest) -> dict[str,
 
 @app.post("/api/sessions/{session_id}/confirm-all-review")
 def api_confirm_all_review(session_id: int, student_id: int | None = None) -> dict[str, int]:
+    save_undo_snapshot(session_id, "批量确认待核对照片")
     with get_conn() as conn:
         if student_id:
             cur = conn.execute(
@@ -787,3 +1124,122 @@ def api_export_session(session_id: int, req: ExportRequest) -> dict[str, str]:
 
     jid = create_bg_job("export", "按教练课堂与学员打包导出照片", task)
     return {"job_id": jid}
+
+
+# ==================== 第三方通用云端视觉大模型增强识别 ====================
+
+
+class CloudConfigUpdateRequest(BaseModel):
+    provider: str = "qwen"
+    protocol: str = "openai_compat"
+    base_url: str = ""
+    api_key: str = ""
+    model: str = ""
+    proxy: str = ""
+    concurrency: int = 2
+    batch_size: int = 4
+
+
+class CloudEnhanceRequest(BaseModel):
+    scope: str = "uncertain_only"  # 'uncertain_only' | 'all_auto'
+
+
+@app.get("/api/cloud/config")
+def api_get_cloud_config() -> dict[str, Any]:
+    return get_public_cloud_config()
+
+
+@app.post("/api/cloud/config")
+def api_save_cloud_config(req: CloudConfigUpdateRequest) -> dict[str, Any]:
+    save_cloud_config(req.model_dump())
+    return get_public_cloud_config()
+
+
+@app.post("/api/cloud/test")
+def api_test_cloud_config(req: CloudConfigUpdateRequest) -> dict[str, Any]:
+    try:
+        return test_cloud_connection(req.model_dump())
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/sessions/{session_id}/cloud-enhance")
+def api_cloud_enhance_session(session_id: int, req: CloudEnhanceRequest) -> dict[str, str]:
+    save_undo_snapshot(session_id, "云端AI增强识别")
+
+    def task(progress_cb: Any) -> dict[str, Any]:
+        return run_cloud_vision_enhance(
+            session_id=session_id,
+            scope=req.scope,
+            progress_cb=progress_cb,
+        )
+
+    jid = create_bg_job("cloud_enhance", "云端多模态视觉大模型增强识别", task)
+    return {"job_id": jid}
+
+
+# ==================== 多轮检测效果持续评测实验室 (Benchmark Lab) ====================
+
+
+class BenchmarkCreateRequest(BaseModel):
+    session_id: int
+    suite_name: str = ""
+    anchors_per_student: int = 1
+
+
+class BenchmarkRunRequest(BaseModel):
+    round_label: str = ""
+    engine_mode: str = "local"  # 'local' | 'hybrid_cloud'
+    burst_gap_sec: float = 2.5
+    face_high_thresh: float = 0.42
+    enable_clothing_fallback: bool = True
+
+
+@app.get("/api/benchmarks")
+def api_list_benchmarks(suite_id: int | None = None) -> dict[str, Any]:
+    return list_benchmarks_and_runs(suite_id)
+
+
+@app.post("/api/benchmarks/create")
+def api_create_benchmark(req: BenchmarkCreateRequest) -> dict[str, Any]:
+    try:
+        return create_benchmark_from_session(
+            session_id=req.session_id,
+            suite_name=req.suite_name,
+            anchors_per_student=req.anchors_per_student,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/benchmarks/{suite_id}/run")
+def api_run_benchmark_round(suite_id: int, req: BenchmarkRunRequest) -> dict[str, str]:
+    def task(progress_cb: Any) -> dict[str, Any]:
+        return run_benchmark_round(
+            suite_id=suite_id,
+            round_label=req.round_label,
+            engine_mode=req.engine_mode,
+            burst_gap_sec=req.burst_gap_sec,
+            face_high_thresh=req.face_high_thresh,
+            enable_clothing_fallback=req.enable_clothing_fallback,
+            progress_cb=progress_cb,
+        )
+
+    jid = create_bg_job("benchmark_run", "正在沙盒中运行单轮盲测与错题对比", task)
+    return {"job_id": jid}
+
+
+@app.post("/api/benchmarks/{suite_id}/sweep")
+def api_run_benchmark_sweep(suite_id: int) -> dict[str, str]:
+    def task(progress_cb: Any) -> dict[str, Any]:
+        return run_parameter_sweep(suite_id=suite_id, progress_cb=progress_cb)
+
+    jid = create_bg_job("benchmark_sweep", "正在自动执行 4 轮多参数对比寻优实验", task)
+    return {"job_id": jid}
+
+
+@app.delete("/api/benchmarks/{suite_id}")
+def api_delete_benchmark(suite_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM benchmark_suites WHERE id = ?", (suite_id,))
+    return {"ok": True}

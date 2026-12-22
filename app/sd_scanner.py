@@ -18,6 +18,7 @@ from PIL import Image, ImageOps
 
 from app.database import get_conn
 from app.paths import THUMBS_DIR, ensure_runtime_dirs
+from app.scenes import get_scene_profile
 
 JPG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".hif", ".heic"}
 RAW_EXTS = {".arw", ".cr2", ".cr3", ".nef", ".nrw", ".raf", ".dng", ".rw2", ".orf", ".pef"}
@@ -513,32 +514,37 @@ def scan_folder_into_session(
     session_name: str = "",
     date_filter: str = "",
     burst_gap_sec: float = 2.5,
+    scene_type: str = "surf",
+    min_target_photos: int = 15,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """
     完整导入扫描流程：
     1. 扫描目录并配对 ARW+JPG
     2. 多核并发抽取轻量预览缩略图 + 毫秒级 EXIF 时间
-    3. 按时间轴自动聚合冲浪连拍组 (Burst Grouping)
+    3. 按时间轴自动聚合高速连拍组 (Burst Grouping)
     """
     if progress_cb:
         progress_cb(0, 100, "正在检索相机存储卡目录与配对 ARW/JPG...")
 
+    profile = get_scene_profile(scene_type)
     candidates = discover_assets(source_dir, date_filter=date_filter)
     total = len(candidates)
 
     today_str = date_filter or datetime.now().strftime("%Y-%m-%d")
     if not session_name:
         folder_title = Path(source_dir).name or "SD卡"
-        session_name = f"{today_str} 冲浪拍摄 ({folder_title})"
+        session_name = f"{today_str} {profile['short_title']} ({folder_title})"
+
+    target_cnt = max(1, int(min_target_photos or profile["default_target_photos"]))
 
     with get_conn() as conn:
         cur = conn.execute(
             """
-            INSERT INTO sessions (name, source_dir, session_date, burst_gap_sec, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO sessions (name, source_dir, session_date, scene_type, min_target_photos, burst_gap_sec, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (session_name, str(Path(source_dir).resolve()), today_str, burst_gap_sec, time.time()),
+            (session_name, str(Path(source_dir).resolve()), today_str, profile["id"], target_cnt, burst_gap_sec, time.time()),
         )
         session_id = int(cur.lastrowid)
 

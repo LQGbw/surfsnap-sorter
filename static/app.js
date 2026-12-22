@@ -15,6 +15,9 @@ const state = {
   inspectFaces: [],
   inspectObjects: [],
   selectedFaceIndex: 0,
+  mergeCheckedIds: new Set(),
+  quickPickPhotoIds: [],
+  quickPickPendingSids: new Set(),
   dragType: null, // 'photos' | 'student'
   dragPayload: null,
 };
@@ -66,6 +69,7 @@ async function initApp() {
     const info = await api("/api/system/info");
     state.systemInfo = info;
     renderSessionDropdown(info.sessions || []);
+    renderSceneSelectors();
     renderDriveChips();
     renderBaiduChips();
 
@@ -81,9 +85,19 @@ async function initApp() {
     if (val) loadSession(val);
   });
 
+  document.addEventListener("click", () => {
+    closeQuickPicker();
+  });
+
   document.addEventListener("keydown", (e) => {
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && tag !== "INPUT" && tag !== "TEXTAREA") {
+      e.preventDefault();
+      runUndo();
+      return;
+    }
     const inspectOpen = document.getElementById("inspectModal").classList.contains("open");
-    if (inspectOpen && document.activeElement.tagName !== "INPUT") {
+    if (inspectOpen && tag !== "INPUT") {
       if (e.key === "ArrowLeft") stepInspectPhoto(-1);
       if (e.key === "ArrowRight") stepInspectPhoto(1);
       if (e.key === "Escape") closeModal("inspectModal");
@@ -210,6 +224,8 @@ async function submitScan() {
   const date_filter = document.getElementById("scanDateFilter").value.trim();
   const burst_gap_sec = parseFloat(document.getElementById("scanBurstGap").value) || 2.5;
   const session_name = document.getElementById("scanSessionName").value.trim();
+  const scene_type = (document.getElementById("scanSceneSelect") && document.getElementById("scanSceneSelect").value) || "surf";
+  const min_target_photos = parseInt((document.getElementById("scanTargetPhotos") && document.getElementById("scanTargetPhotos").value) || "15", 10) || 15;
 
   closeModal("scanModal");
   try {
@@ -218,8 +234,10 @@ async function submitScan() {
       date_filter,
       burst_gap_sec,
       session_name,
+      scene_type,
+      min_target_photos,
     });
-    const res = await waitJob(job_id, "📂 正在扫描存储卡并聚合冲浪连拍...");
+    const res = await waitJob(job_id, "📂 正在扫描存储卡并聚合高速连拍...");
     const info = await api("/api/system/info");
     state.systemInfo = info;
     state.sessionId = res.session_id;
@@ -236,6 +254,7 @@ async function loadSession(sessionId, keepSelection = false) {
     const data = await api(`/api/sessions/${sessionId}`);
     state.sessionId = sessionId;
     state.session = data.session;
+    state.sceneProfile = data.scene_profile || null;
     state.classes = data.classes;
     state.students = data.students;
     state.photos = data.photos;
@@ -246,9 +265,28 @@ async function loadSession(sessionId, keepSelection = false) {
 
     document.getElementById("sessionSelect").value = String(sessionId);
     document.getElementById("inputBurstGap").value = data.session.burst_gap_sec || 2.5;
+    const tbScene = document.getElementById("toolbarSceneSelect");
+    if (tbScene && data.session.scene_type) {
+      tbScene.value = data.session.scene_type;
+    }
+    const brandIcon = document.getElementById("brandSceneIcon");
+    if (brandIcon && data.scene_profile && data.scene_profile.name) {
+      brandIcon.textContent = Array.from(data.scene_profile.name)[0] || "🏄";
+    }
     document.getElementById("btnAutoCluster").disabled = data.photos.length === 0;
     document.getElementById("btnAutoClassify").disabled = data.photos.length === 0;
     document.getElementById("btnExport").disabled = data.photos.length === 0;
+
+    const undoInfo = data.undo || { count: 0, last_action: "" };
+    const btnUndo = document.getElementById("btnUndo");
+    if (btnUndo) {
+      btnUndo.disabled = undoInfo.count === 0;
+      btnUndo.textContent = undoInfo.count > 0 ? `↩️ 撤销 (${undoInfo.count})` : "↩️ 撤销";
+      btnUndo.title =
+        undoInfo.count > 0
+          ? `撤销上一步：${undoInfo.last_action} (快捷键 Ctrl+Z)`
+          : "暂无可撤销操作 (快捷键 Ctrl+Z)";
+    }
 
     renderSidebar();
     renderGallery();
@@ -289,10 +327,25 @@ function getStudentMap() {
 }
 
 function renderSidebar() {
-  const st = state.stats || { total_photos: 0, needs_review_photos: 0, unassigned_photos: 0 };
+  const st = state.stats || { total_photos: 0, needs_review_photos: 0, unassigned_photos: 0, low_photo_students: 0, min_target_photos: 15 };
   document.getElementById("cntAll").textContent = st.total_photos;
   document.getElementById("cntReview").textContent = st.needs_review_photos;
   document.getElementById("cntUnassigned").textContent = st.unassigned_photos;
+
+  const lowBadge = document.getElementById("cntLowPhoto");
+  if (lowBadge) {
+    const payingCount = state.students.filter((x) => !x.is_staff).length;
+    if (!state.sessionId || payingCount === 0) {
+      lowBadge.className = "badge";
+      lowBadge.textContent = `目标${st.min_target_photos || 15}张`;
+    } else if (st.low_photo_students > 0) {
+      lowBadge.className = "badge badge-danger";
+      lowBadge.textContent = `⚠️ ${st.low_photo_students}人不足${st.min_target_photos}张`;
+    } else {
+      lowBadge.className = "badge badge-ok";
+      lowBadge.textContent = `✓ 全员满${st.min_target_photos}张`;
+    }
+  }
 
   document.getElementById("navAll").classList.toggle("active", state.filter === "all");
   document.getElementById("navReview").classList.toggle("active", state.filter === "review");
@@ -370,12 +423,6 @@ function renderSidebar() {
   }
 
   container.innerHTML = html;
-
-  // 同步更新批量工具栏的目标学员下拉框
-  const batchSel = document.getElementById("batchTargetStudent");
-  batchSel.innerHTML = state.students.length
-    ? state.students.map((s) => `<option value="${s.id}">${escapeHtml(s.name)}</option>`).join("")
-    : `<option value="">请先创建学员</option>`;
 }
 
 function buildBoardColorOptionsHtml(emptyText = "-- 自动从海里照片识别冲浪板颜色 --") {
@@ -388,16 +435,22 @@ function buildBoardColorOptionsHtml(emptyText = "-- 自动从海里照片识别�
 
 function renderStudentRowHtml(s) {
   const isActive = state.filter === `student:${s.id}`;
-  const avatarHtml = s.avatar_url
-    ? `<img class="student-avatar" src="${escapeHtml(s.avatar_url)}" alt="" />`
-    : `<div class="student-avatar">${escapeHtml(s.name.slice(0, 1))}</div>`;
-  const reviewBadge =
-    s.review_count > 0
-      ? `<span class="badge badge-warn" title="含 ${s.review_count} 张待核对照片">${s.photo_count} (${s.review_count}?)</span>`
-      : `<span class="badge">${s.photo_count}</span>`;
-  const boardTag = s.board_color_label
-    ? `<span style="color:#fcd34d;">${escapeHtml(s.board_color_label)}</span>`
-    : `<span title="已采集冲浪板颜色特征数">🏄×${s.board_proto_count || 0}</span>`;
+  const imgSrc = s.avatar_url || s.best_photo_url || "";
+  const avatarHtml = imgSrc
+    ? `<img class="student-avatar" src="${escapeHtml(imgSrc)}" alt="" title="🔍 点击放大看清样貌、改名或分班" onclick="event.stopPropagation(); openAvatarZoomModal(${s.id})" />`
+    : `<div class="student-avatar" title="🔍 点击查看详情与调整分班" onclick="event.stopPropagation(); openAvatarZoomModal(${s.id})">${escapeHtml(s.name.slice(0, 1))}</div>`;
+  const minTarget = (state.stats && state.stats.min_target_photos) || 15;
+  let reviewBadge = "";
+  if (s.is_staff) {
+    reviewBadge = `<span class="badge" title="教练/老师/领队（免少片预警）">🧢 ${s.photo_count}</span>`;
+  } else if (s.is_low_photo) {
+    reviewBadge = `<span class="badge badge-danger" title="⚠️ 少片预警：当前仅 ${s.photo_count} 张，距达标线 ${minTarget} 张还差 ${s.shortfall} 张！">⚠️ ${s.photo_count}/${minTarget}</span>`;
+  } else if (s.review_count > 0) {
+    reviewBadge = `<span class="badge badge-warn" title="含 ${s.review_count} 张待核对照片">${s.photo_count} (${s.review_count}?)</span>`;
+  } else {
+    reviewBadge = `<span class="badge badge-ok" title="出片已达标">${s.photo_count}</span>`;
+  }
+  const subText = s.board_color_label || s.note || "";
 
   return `
     <div class="student-row ${isActive ? "active" : ""}"
@@ -410,16 +463,11 @@ function renderStudentRowHtml(s) {
       ${avatarHtml}
       <div class="student-meta">
         <div class="student-name">${escapeHtml(s.name)}</div>
-        <div class="student-protos">
-          <span title="已采集正/侧脸特征数">👤×${s.face_proto_count}</span>
-          ${boardTag}
-          <span title="已采集防晒服外观特征数">👕×${s.cloth_proto_count}</span>
-        </div>
+        ${subText ? `<div class="student-protos"><span style="color:#94a3b8;">${escapeHtml(subText)}</span></div>` : ""}
       </div>
       <div class="student-actions" onclick="event.stopPropagation()">
         ${reviewBadge}
-        <button class="icon-btn" title="改名 / 设冲浪板色 / 分班 / 合并" onclick="openStudentModal(${s.id})">✎</button>
-        <button class="icon-btn" title="删除学员" onclick="deleteStudent(${s.id})">✕</button>
+        <button class="icon-btn hover-only-btn" title="删除该角色 (可 Ctrl+Z 撤销)" onclick="deleteStudent(${s.id})">✕</button>
       </div>
     </div>
   `;
@@ -635,19 +683,26 @@ function renderGallery() {
   if (curArr.length) burstGroups.push({ burst_id: curBid, items: curArr });
 
   container.innerHTML = burstGroups
-    .map((g) => {
+    .map((g, gIdx) => {
       const first = g.items[0];
-      const totalBurstSize = first.burst_size || g.items.length;
-      const pidsJson = JSON.stringify(g.items.map((x) => x.id));
+      const pids = g.items.map((x) => x.id);
+      const pidsJson = JSON.stringify(pids);
+      const allSelected = pids.every((id) => state.selectedPhotoIds.has(id));
+      const prevBid = gIdx > 0 ? burstGroups[gIdx - 1].burst_id : null;
+      const mergePrevBtn = prevBid
+        ? `<button class="btn btn-sm burst-hover-btn" title="与上一组连拍 #${prevBid} 合并为同一组" onclick="mergeTwoBursts(${prevBid}, ${g.burst_id})">🔗 并入上组</button>`
+        : "";
       return `
         <div class="burst-section">
           <div class="burst-header">
-            <div>
-              <strong style="color:#e2e8f0;">🌊 连拍序列 #${g.burst_id}</strong>
-              <span style="margin-left:8px;">🕒 ${escapeHtml(first.capture_str)} · 本组显示 ${g.items.length}/${totalBurstSize} 张</span>
-            </div>
-            <div style="display:flex; gap:6px;">
-              <button class="btn btn-sm" onclick='toggleSelectBurst(${pidsJson})'>选中本组</button>
+            <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer;" title="勾选整组后可直接拖动到左侧学员归类">
+              <input type="checkbox" ${allSelected ? "checked" : ""} onchange='toggleSelectBurst(${pidsJson})' />
+              <strong style="color:#e2e8f0;">🌊 连拍 #${g.burst_id}</strong>
+              <span>${escapeHtml(first.time_short)} (${g.items.length}张)</span>
+            </label>
+            <div style="display:flex; gap:6px; align-items:center;">
+              ${mergePrevBtn}
+              <button class="btn btn-sm burst-hover-btn" title="将这一整组连拍照片统一修改归属学员" onclick='openQuickPicker(event, ${pidsJson})'>整组改归属 ▾</button>
             </div>
           </div>
           <div class="photo-grid">
@@ -663,7 +718,7 @@ function renderPhotoCardHtml(p, stuMap) {
   const isSel = state.selectedPhotoIds.has(p.id);
   let tagsHtml = "";
   if (!p.tags.length) {
-    tagsHtml = `<span class="tag-empty">未归类</span>`;
+    tagsHtml = `<span class="tag-empty">未归类 ▾</span>`;
   } else {
     tagsHtml = p.tags
       .map((t) => {
@@ -671,26 +726,27 @@ function renderPhotoCardHtml(p, stuMap) {
         const name = st ? st.name : `#${t.student_id}`;
         if (t.needs_review) {
           let icon = "👀";
-          let tip = `AI 侧脸推测 (${Math.round(t.confidence * 100)}%)，点击直接确认`;
-          if (t.source === "burst_cloth_swap") {
-            icon = "👕🔄";
-            tip = `疑似中途换板：防晒服/下装高度唯一吻合 (${Math.round(t.confidence * 100)}%)，点击直接确认`;
-          } else if (t.source.includes("board")) {
-            icon = "🏄👕";
-            tip = `该时段冲浪板色+防晒服联合匹配 (${Math.round(t.confidence * 100)}%)，点击直接确认`;
-          } else if (t.source.includes("cloth")) {
-            icon = "👕";
-            tip = `防晒服外观匹配 (${Math.round(t.confidence * 100)}%)，点击直接确认`;
-          }
-          return `<span class="tag-pill tag-review" title="${tip}" onclick="event.stopPropagation(); quickConfirmSingle(${p.id}, ${t.student_id})">${icon} ${escapeHtml(name)}? ✓</span>`;
+          if (t.source.startsWith("cloud_ai")) icon = "☁️";
+          else if (t.source === "burst_cloth_swap") icon = "👕🔄";
+          else if (t.source.includes("board")) icon = "🏄👕";
+          else if (t.source.includes("cloth")) icon = "👕";
+          return `<span class="tag-pill tag-review" title="待核对：点击打开选人弹窗修改或确认">${icon} ${escapeHtml(name)}?</span>`;
+        }
+        if (t.source.startsWith("cloud_ai")) {
+          return `<span class="tag-pill tag-confirmed" title="云端多模态视觉大模型识别确认">☁️ ${escapeHtml(name)}</span>`;
         }
         if (t.source.startsWith("burst")) {
-          return `<span class="tag-pill tag-burst" title="同组冲浪连拍自动继承">🔗 ${escapeHtml(name)}</span>`;
+          return `<span class="tag-pill tag-burst" title="点击标签可改选其他学员">🔗 ${escapeHtml(name)}</span>`;
         }
-        return `<span class="tag-pill tag-confirmed" title="人脸高置信度/人工确认">✓ ${escapeHtml(name)}</span>`;
+        return `<span class="tag-pill tag-confirmed" title="点击标签可改选其他学员">✓ ${escapeHtml(name)}</span>`;
       })
       .join("");
   }
+
+  const splitBtnHtml =
+    p.burst_index > 0
+      ? `<button class="split-burst-btn" title="本组混进了第二个人？从这张起拆成新组" onclick="event.stopPropagation(); splitBurstAtPhoto(${p.id})">✂️ 拆组</button>`
+      : "";
 
   return `
     <div id="pcard-${p.id}" class="photo-card ${isSel ? "selected" : ""}"
@@ -704,8 +760,9 @@ function renderPhotoCardHtml(p, stuMap) {
           <span class="fmt-pill">${escapeHtml(p.format)}</span>
           <span class="check-circle">✓</span>
         </div>
-        <button class="anchor-hover-btn" onclick="event.stopPropagation(); openInspectModal(${p.id})">
-          🎯 定妆建档 / 查看
+        ${splitBtnHtml}
+        <button class="anchor-hover-btn" title="放大原图 / 框选人脸建档" onclick="event.stopPropagation(); openInspectModal(${p.id})">
+          🔍 放大
         </button>
       </div>
       <div class="photo-footer">
@@ -713,7 +770,9 @@ function renderPhotoCardHtml(p, stuMap) {
           <strong>${escapeHtml(p.stem)}</strong>
           <span>${escapeHtml(p.time_short)}</span>
         </div>
-        <div class="tag-pills">${tagsHtml}</div>
+        <div class="tag-pills clickable-tags" title="点击选择归属学员（若已勾选多张照片则批量修改）" onclick="openPhotoTagPicker(event, ${p.id})">
+          ${tagsHtml}
+        </div>
       </div>
     </div>
   `;
@@ -728,14 +787,11 @@ function onPhotoCardClick(event, photoId) {
       const [a, b] = idx1 < idx2 ? [idx1, idx2] : [idx2, idx1];
       for (let i = a; i <= b; i++) state.selectedPhotoIds.add(list[i].id);
     }
-  } else if (event.ctrlKey || event.metaKey) {
-    if (state.selectedPhotoIds.has(photoId)) state.selectedPhotoIds.delete(photoId);
-    else state.selectedPhotoIds.add(photoId);
   } else {
-    if (state.selectedPhotoIds.has(photoId) && state.selectedPhotoIds.size === 1) {
-      state.selectedPhotoIds.clear();
+    // 点击即选中，再次点击即取消选中（无需按住 Ctrl 即可轻松多选）
+    if (state.selectedPhotoIds.has(photoId)) {
+      state.selectedPhotoIds.delete(photoId);
     } else {
-      state.selectedPhotoIds.clear();
       state.selectedPhotoIds.add(photoId);
     }
   }
@@ -780,7 +836,26 @@ function updateBatchBar() {
     bar.style.display = "none";
   } else {
     bar.style.display = "flex";
-    document.getElementById("selCountText").textContent = `已选 ${cnt} 张（可直接拖动照片到左侧学员名上归类，按住 Alt 拖动可添加为多人合照）`;
+    document.getElementById("selCountText").textContent = `已选 ${cnt} 张`;
+  }
+}
+
+function openQuickPickerForSelection(event) {
+  const pids = Array.from(state.selectedPhotoIds);
+  if (!pids.length) return;
+  openQuickPicker(event, pids, false);
+}
+
+async function runUndo() {
+  if (!state.sessionId) return;
+  const btn = document.getElementById("btnUndo");
+  if (btn && btn.disabled) return;
+  try {
+    const res = await api(`/api/sessions/${state.sessionId}/undo`, "POST");
+    await loadSession(state.sessionId, false);
+    showToast(`↩️ 已撤销：${res.action_label}`);
+  } catch (err) {
+    showToast(err.message);
   }
 }
 
@@ -822,13 +897,12 @@ async function onDropToStudent(event, targetStudentId) {
 
   if (state.dragType === "photos" && state.dragPayload && state.dragPayload.length) {
     const mode = event.altKey ? "add" : "replace";
-    const apply_whole_burst = document.getElementById("chkSyncBurstMove").checked;
     try {
       const res = await api(`/api/sessions/${state.sessionId}/assign-tags`, "POST", {
         photo_ids: state.dragPayload,
         student_id: targetStudentId,
         mode,
-        apply_whole_burst,
+        apply_whole_burst: false,
       });
       const st = getStudentMap().get(targetStudentId);
       await loadSession(state.sessionId, false);
@@ -839,14 +913,8 @@ async function onDropToStudent(event, targetStudentId) {
       showToast(err.message);
     }
   } else if (state.dragType === "student" && state.dragPayload && state.dragPayload !== targetStudentId) {
-    if (confirm("要将拖动的学员合并到该目标学员名下吗？")) {
-      await api(`/api/sessions/${state.sessionId}/merge-students`, "POST", {
-        source_student_id: state.dragPayload,
-        target_student_id: targetStudentId,
-      });
-      await loadSession(state.sessionId, true);
-      showToast("两位人物已合并！");
-    }
+    // 拖拽学员到另一位学员上时，直接打开大头像可视化对比合并面板！
+    openVisualMergeModal([targetStudentId, state.dragPayload]);
   }
 }
 
@@ -854,11 +922,10 @@ async function onDropToUnassigned(event) {
   event.preventDefault();
   event.currentTarget.classList.remove("drop-hover");
   if (state.dragType !== "photos" || !state.dragPayload) return;
-  const apply_whole_burst = document.getElementById("chkSyncBurstMove").checked;
   const res = await api(`/api/sessions/${state.sessionId}/assign-tags`, "POST", {
     photo_ids: state.dragPayload,
     mode: "clear",
-    apply_whole_burst,
+    apply_whole_burst: false,
   });
   await loadSession(state.sessionId, false);
   showToast(`已将 ${res.updated} 张照片移回未归类`);
@@ -882,13 +949,12 @@ async function batchAssignSelected(mode) {
   if ((mode === "replace" || mode === "add") && !student_id) {
     return showToast("请先在左侧创建至少一位学员");
   }
-  const apply_whole_burst = document.getElementById("chkSyncBurstMove").checked;
   try {
     const res = await api(`/api/sessions/${state.sessionId}/assign-tags`, "POST", {
       photo_ids: pids,
       student_id,
       mode,
-      apply_whole_burst,
+      apply_whole_burst: false,
     });
     await loadSession(state.sessionId, false);
     showToast(`批量操作完成：共更新 ${res.updated} 张照片`);
@@ -1227,3 +1293,908 @@ async function openNativeExplorer(folderPath) {
 }
 
 window.addEventListener("DOMContentLoaded", initApp);
+
+// ==================== 新增 1：点击头像高清样貌与代表原图放大查看器 ====================
+
+function buildClassSelectOptionsHtml(emptyLabel = "-- 未分班 --") {
+  return (
+    `<option value="">${escapeHtml(emptyLabel)}</option>` +
+    state.classes
+      .map((c) => {
+        const label = [c.time_slot, c.coach_name, c.name].filter(Boolean).join(" · ");
+        return `<option value="${c.id}">${escapeHtml(label)}</option>`;
+      })
+      .join("")
+  );
+}
+
+function openAvatarZoomModal(studentId) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+
+  document.getElementById("zoomStudentId").value = s.id;
+  document.getElementById("zoomModalTitle").textContent = `🔍 学员样貌放大核对：${s.name}（共 ${s.photo_count} 张照片）`;
+  document.getElementById("zoomNameInput").value = s.name;
+
+  const clsSel = document.getElementById("zoomClassSelect");
+  clsSel.innerHTML = buildClassSelectOptionsHtml("-- 暂未分配教练课堂 --");
+  clsSel.value = s.class_id ? String(s.class_id) : "";
+
+  const boardSel = document.getElementById("zoomBoardSelect");
+  boardSel.innerHTML = buildBoardColorOptionsHtml("-- 自动从画面识别装备颜色 --");
+  boardSel.value = s.board_color || "";
+  const staffChk = document.getElementById("zoomIsStaffChk");
+  if (staffChk) staffChk.checked = Boolean(s.is_staff);
+
+  const bigAvatar = document.getElementById("zoomBigAvatarImg");
+  bigAvatar.src = s.avatar_url || s.best_photo_url || "";
+  bigAvatar.style.display = s.avatar_url || s.best_photo_url ? "block" : "none";
+
+  const fullImg = document.getElementById("zoomFullPhotoImg");
+  const samples = s.sample_photos || [];
+  const mainUrl = s.best_photo_url || (samples[0] && samples[0].thumb_url) || s.avatar_url || "";
+  fullImg.src = mainUrl;
+
+  const strip = document.getElementById("zoomSamplesStrip");
+  if (samples.length > 0) {
+    strip.innerHTML = samples
+      .map(
+        (sp, i) => `
+          <img class="zoom-sample-item ${i === 0 ? "active" : ""}"
+               src="${escapeHtml(sp.thumb_url)}"
+               title="${escapeHtml(sp.stem)}（点击放大查看，双击进入人脸框选）"
+               onclick="switchZoomSamplePhoto(this, '${escapeHtml(sp.thumb_url)}')"
+               ondblclick="closeModal('avatarZoomModal'); openInspectModal(${sp.id})" />
+        `
+      )
+      .join("");
+  } else {
+    strip.innerHTML = `<span style="font-size:12px; color:#64748b;">该角色暂未归入照片</span>`;
+  }
+
+  openModal("avatarZoomModal");
+}
+
+function switchZoomSamplePhoto(el, url) {
+  document.getElementById("zoomFullPhotoImg").src = url;
+  document.querySelectorAll(".zoom-sample-item").forEach((item) => item.classList.remove("active"));
+  el.classList.add("active");
+}
+
+async function saveZoomStudentEdit() {
+  const sid = Number(document.getElementById("zoomStudentId").value);
+  const name = document.getElementById("zoomNameInput").value.trim();
+  const clsVal = document.getElementById("zoomClassSelect").value;
+  const class_id = clsVal ? Number(clsVal) : null;
+  const board_color = document.getElementById("zoomBoardSelect").value;
+  const staffChk = document.getElementById("zoomIsStaffChk");
+  const is_staff = staffChk ? staffChk.checked : undefined;
+  if (!name) return showToast("姓名不能为空");
+
+  try {
+    await api(`/api/students/${sid}`, "PUT", { name, class_id, board_color, is_staff });
+    closeModal("avatarZoomModal");
+    await loadSession(state.sessionId, true);
+    showToast(`已保存 [${name}] 的信息与所属课堂组别`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function jumpToMergeFromZoom() {
+  const sid = Number(document.getElementById("zoomStudentId").value);
+  closeModal("avatarZoomModal");
+  openVisualMergeModal([sid]);
+}
+
+function filterToZoomStudent() {
+  const sid = Number(document.getElementById("zoomStudentId").value);
+  closeModal("avatarZoomModal");
+  setFilter(`student:${sid}`);
+}
+
+// ==================== 新增 2：大头像多角色可视化勾选合并面板 ====================
+
+function openVisualMergeModal(preselectIds = []) {
+  if (!state.sessionId) return showToast("请先导入照片批次");
+  if (state.students.length < 2) {
+    return showToast("当前少于 2 个识别角色，无需合并");
+  }
+  state.mergeCheckedIds = new Set(preselectIds.map(Number));
+
+  const clsSel = document.getElementById("mergeFinalClass");
+  clsSel.innerHTML = buildClassSelectOptionsHtml("-- 保持原课堂组别 / 未分班 --");
+
+  renderVisualMergeGrid();
+  syncMergeFooterInputs();
+  openModal("visualMergeModal");
+}
+
+function renderVisualMergeGrid() {
+  const grid = document.getElementById("visualMergeGrid");
+  const clsMap = new Map(state.classes.map((c) => [c.id, c]));
+
+  grid.innerHTML = state.students
+    .map((s) => {
+      const checked = state.mergeCheckedIds.has(s.id);
+      const cls = s.class_id ? clsMap.get(s.class_id) : null;
+      const clsName = cls ? [cls.coach_name, cls.name].filter(Boolean).join("·") : "未分班";
+      const imgUrl = s.avatar_url || s.best_photo_url || "";
+      return `
+        <div class="merge-card ${checked ? "checked" : ""}" onclick="toggleMergeCard(${s.id})">
+          <button class="merge-zoom-btn" title="放大看清这个人的全身代表照" onclick="event.stopPropagation(); openAvatarZoomModal(${s.id})">🔍大图</button>
+          <span class="merge-check-badge">✓</span>
+          ${
+            imgUrl
+              ? `<img class="merge-card-avatar" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(s.name)}" />`
+              : `<div class="merge-card-avatar" style="display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:700;">${escapeHtml(s.name.slice(0, 1))}</div>`
+          }
+          <div style="font-weight:700; font-size:13px; text-align:center;">${escapeHtml(s.name)}</div>
+          <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(clsName)} · <strong>${s.photo_count}张</strong></div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function toggleMergeCard(studentId) {
+  if (state.mergeCheckedIds.has(studentId)) {
+    state.mergeCheckedIds.delete(studentId);
+  } else {
+    state.mergeCheckedIds.add(studentId);
+  }
+  renderVisualMergeGrid();
+  syncMergeFooterInputs();
+}
+
+function syncMergeFooterInputs() {
+  const ids = Array.from(state.mergeCheckedIds);
+  document.getElementById("mergeSelSummary").textContent = `已勾选 ${ids.length} 个角色`;
+  if (ids.length >= 1) {
+    // 默认拿第一个勾选的角色（或已有非默认名字/已分班的角色）填作合并后名字和课堂
+    const chosen = ids.map((id) => state.students.find((s) => s.id === id)).filter(Boolean);
+    const namedOne = chosen.find((s) => !s.name.startsWith("学员_")) || chosen[0];
+    const classedOne = chosen.find((s) => s.class_id) || chosen[0];
+    const nameInput = document.getElementById("mergeFinalName");
+    if (!nameInput.value || nameInput.value.startsWith("学员_")) {
+      nameInput.value = namedOne ? namedOne.name : "";
+    }
+    if (classedOne && classedOne.class_id) {
+      document.getElementById("mergeFinalClass").value = String(classedOne.class_id);
+    }
+  }
+}
+
+async function submitVisualBatchMerge() {
+  const ids = Array.from(state.mergeCheckedIds);
+  if (ids.length < 2) {
+    return showToast("请至少点击勾选 2 个需要合并为同一人的角色卡片！");
+  }
+  const target_student_id = ids[0];
+  const source_student_ids = ids.slice(1);
+  const new_name = document.getElementById("mergeFinalName").value.trim();
+  const clsVal = document.getElementById("mergeFinalClass").value;
+  const class_id = clsVal ? Number(clsVal) : null;
+
+  try {
+    const res = await api(`/api/sessions/${state.sessionId}/merge-students-batch`, "POST", {
+      target_student_id,
+      source_student_ids,
+      new_name,
+      class_id,
+    });
+    closeModal("visualMergeModal");
+    if (state.filter.startsWith("student:")) {
+      const curSid = Number(state.filter.split(":")[1]);
+      if (source_student_ids.includes(curSid)) {
+        state.filter = `student:${target_student_id}`;
+      }
+    }
+    await loadSession(state.sessionId, true);
+    showToast(`✅ 已成功将 ${res.merged_count} 个重复角色合并为同一人！`);
+  } catch (err) {
+    showToast("合并失败: " + err.message);
+  }
+}
+
+// ==================== 新增 3：悬浮大头像快选改人 & 手动拆分/合并连拍分组 ====================
+
+function openPhotoTagPicker(event, photoId) {
+  // 若当前点击的这张照片处于多选勾选状态，则一并修改所有已勾选照片的归属！
+  const pids =
+    state.selectedPhotoIds.has(photoId) && state.selectedPhotoIds.size > 1
+      ? Array.from(state.selectedPhotoIds)
+      : [photoId];
+  openQuickPicker(event, pids);
+}
+
+function openQuickPicker(event, photoIds) {
+  event.stopPropagation();
+  state.quickPickPhotoIds = photoIds;
+
+  // 初始化弹窗内的暂存勾选集合（在点击【✅ 确定归类】前绝不提前刷新或让照片消失！）
+  const targetPhotos = photoIds.map((id) => state.photos.find((p) => p.id === id)).filter(Boolean);
+  const initSids = new Set();
+  if (targetPhotos.length === 1) {
+    for (const t of targetPhotos[0].tags) initSids.add(t.student_id);
+  } else if (targetPhotos.length > 1) {
+    for (const s of state.students) {
+      if (targetPhotos.every((p) => p.tags.some((t) => t.student_id === s.id))) {
+        initSids.add(s.id);
+      }
+    }
+  }
+  state.quickPickPendingSids = initSids;
+
+  const pop = document.getElementById("quickPickerPopover");
+  document.getElementById("qpTitle").textContent =
+    photoIds.length > 1
+      ? `勾选归属人物（共 ${photoIds.length} 张 · 选完点确定）`
+      : "勾选人物（可选多人 · 选完点确定）";
+
+  renderQuickPickerStudentsList();
+
+  pop.classList.add("open");
+  const rect = event.currentTarget.getBoundingClientRect();
+  const popW = 290;
+  const popH = 380;
+  let left = Math.min(window.innerWidth - popW - 14, Math.max(12, rect.left));
+  let top = rect.bottom + 6;
+  if (top + popH > window.innerHeight) {
+    top = Math.max(12, rect.top - popH - 6);
+  }
+  pop.style.left = `${left}px`;
+  pop.style.top = `${top}px`;
+}
+
+function renderQuickPickerStudentsList() {
+  const clsMap = new Map(state.classes.map((c) => [c.id, c]));
+  const listEl = document.getElementById("qpStudentList");
+
+  if (!state.students.length) {
+    listEl.innerHTML = `<div style="font-size:12px; color:var(--text-muted); padding:10px; text-align:center;">暂无学员，请点击下方“+ 新建”</div>`;
+    return;
+  }
+
+  listEl.innerHTML = state.students
+    .map((s) => {
+      const isChecked = state.quickPickPendingSids.has(s.id);
+      const cls = s.class_id ? clsMap.get(s.class_id) : null;
+      const clsLabel = cls ? [cls.coach_name, cls.name].filter(Boolean).join("·") : "未分班";
+      const avUrl = s.avatar_url || s.best_photo_url || "";
+      return `
+        <div class="qp-item ${isChecked ? "current" : ""}" onclick="toggleQuickPickStudent(${s.id})">
+          <div style="width:20px; height:20px; border-radius:5px; border:1.5px solid ${isChecked ? "#10b981" : "#64748b"}; background:${isChecked ? "#10b981" : "transparent"}; color:#fff; display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; flex-shrink:0;">
+            ${isChecked ? "✓" : ""}
+          </div>
+          ${
+            avUrl
+              ? `<img class="qp-avatar" src="${escapeHtml(avUrl)}" alt="" />`
+              : `<div class="qp-avatar" style="display:flex;align-items:center;justify-content:center;font-weight:700;">${escapeHtml(s.name.slice(0, 1))}</div>`
+          }
+          <div style="flex:1; min-width:0;">
+            <div style="font-weight:600; font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+              ${escapeHtml(s.name)}
+            </div>
+            <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(clsLabel)} · ${s.photo_count}张</div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function closeQuickPicker() {
+  const pop = document.getElementById("quickPickerPopover");
+  if (pop) pop.classList.remove("open");
+}
+
+function toggleQuickPickStudent(studentId) {
+  // 仅在弹窗本地切换勾选状态，不提前提交导致照片从待核对列表中消失
+  if (state.quickPickPendingSids.has(studentId)) {
+    state.quickPickPendingSids.delete(studentId);
+  } else {
+    state.quickPickPendingSids.add(studentId);
+  }
+  renderQuickPickerStudentsList();
+}
+
+function uncheckAllInQuickPicker() {
+  state.quickPickPendingSids.clear();
+  renderQuickPickerStudentsList();
+}
+
+async function commitQuickPicker() {
+  const pids = state.quickPickPhotoIds || [];
+  if (!pids.length) return;
+  const student_ids = Array.from(state.quickPickPendingSids);
+  closeQuickPicker();
+
+  try {
+    const res = await api(`/api/sessions/${state.sessionId}/assign-tags`, "POST", {
+      photo_ids: pids,
+      student_ids,
+      mode: "set_exact",
+      apply_whole_burst: false,
+    });
+    await loadSession(state.sessionId, true);
+    if (student_ids.length === 0) {
+      showToast(`已将 ${res.updated} 张照片设为未归类`);
+    } else {
+      const stuMap = getStudentMap();
+      const names = student_ids.map((id) => (stuMap.get(id) ? stuMap.get(id).name : "")).filter(Boolean).join("、");
+      showToast(`✅ 已确认归入 [${names}]（共 ${res.updated} 张）`);
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function openInspectFromQuickPick() {
+  const pid = state.quickPickPhotoIds && state.quickPickPhotoIds[0];
+  closeQuickPicker();
+  if (pid) openInspectModal(pid);
+}
+
+async function splitBurstAtPhoto(photoId) {
+  try {
+    const res = await api(`/api/sessions/${state.sessionId}/split-burst`, "POST", {
+      photo_id: photoId,
+    });
+    if (res.split) {
+      await loadSession(state.sessionId, true);
+      showToast("✂️ 已从该照片处拆分为两个独立的连拍组！现在可分别为两组选择不同学员");
+    } else {
+      showToast(res.message || "无需拆分");
+    }
+  } catch (err) {
+    showToast("拆分连拍组失败: " + err.message);
+  }
+}
+
+async function mergeTwoBursts(burstId1, burstId2) {
+  try {
+    await api(`/api/sessions/${state.sessionId}/merge-bursts`, "POST", {
+      burst_ids: [burstId1, burstId2],
+    });
+    await loadSession(state.sessionId, true);
+    showToast(`🔗 已将两组连拍合并为同一组！`);
+  } catch (err) {
+    showToast("合并连拍组失败: " + err.message);
+  }
+}
+
+// ==================== 新增 4：国内外通用云端多模态视觉大模型增强 ====================
+
+let _cloudPresetsCache = [];
+
+async function openCloudModal() {
+  document.getElementById("cloudTestStatus").style.display = "none";
+  try {
+    const cfg = await api("/api/cloud/config");
+    _cloudPresetsCache = cfg.presets || [];
+    const sel = document.getElementById("cloudProviderSelect");
+    sel.innerHTML = _cloudPresetsCache
+      .map(
+        (p) =>
+          `<option value="${escapeHtml(p.id)}" ${p.id === cfg.provider ? "selected" : ""}>${escapeHtml(p.name)}</option>`
+      )
+      .join("");
+
+    document.getElementById("cloudProtocolSelect").value = cfg.protocol || "openai_compat";
+    document.getElementById("cloudBaseUrlInput").value = cfg.base_url || "";
+    document.getElementById("cloudApiKeyInput").value = cfg.api_key_masked || "";
+    document.getElementById("cloudModelInput").value = cfg.model || "";
+    document.getElementById("cloudProxyInput").value = cfg.proxy || "";
+    document.getElementById("cloudConcurrencyInput").value = cfg.concurrency || 2;
+    document.getElementById("btnRunCloudNow").disabled = !state.sessionId;
+
+    renderCloudModelChips(cfg.provider);
+    openModal("cloudModal");
+  } catch (err) {
+    showToast("读取云端配置失败: " + err.message);
+  }
+}
+
+function onCloudProviderChange() {
+  const pid = document.getElementById("cloudProviderSelect").value;
+  const preset = _cloudPresetsCache.find((x) => x.id === pid);
+  if (!preset) return;
+  document.getElementById("cloudProtocolSelect").value = preset.protocol || "openai_compat";
+  document.getElementById("cloudBaseUrlInput").value = preset.base_url || "";
+  document.getElementById("cloudModelInput").value = preset.default_model || "";
+  document.getElementById("cloudApiKeyInput").placeholder = preset.placeholder_key || "输入 API Key...";
+  renderCloudModelChips(pid);
+}
+
+function renderCloudModelChips(providerId) {
+  const wrap = document.getElementById("cloudModelChips");
+  const preset = _cloudPresetsCache.find((x) => x.id === providerId);
+  const hints = (preset && preset.models_hint) || [];
+  if (!hints.length) {
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.innerHTML =
+    `<span style="font-size:11px; color:var(--text-muted); line-height:24px;">推荐视觉模型(点击填入)：</span>` +
+    hints
+      .map(
+        (m) =>
+          `<span class="chip" style="padding:2px 8px; font-size:11px;" onclick="document.getElementById('cloudModelInput').value='${escapeHtml(m)}'">${escapeHtml(m)}</span>`
+      )
+      .join("");
+}
+
+function collectCloudFormPayload() {
+  return {
+    provider: document.getElementById("cloudProviderSelect").value,
+    protocol: document.getElementById("cloudProtocolSelect").value,
+    base_url: document.getElementById("cloudBaseUrlInput").value.trim(),
+    api_key: document.getElementById("cloudApiKeyInput").value.trim(),
+    model: document.getElementById("cloudModelInput").value.trim(),
+    proxy: document.getElementById("cloudProxyInput").value.trim(),
+    concurrency: parseInt(document.getElementById("cloudConcurrencyInput").value, 10) || 2,
+    batch_size: 4,
+  };
+}
+
+async function testCloudApi() {
+  const box = document.getElementById("cloudTestStatus");
+  box.style.display = "block";
+  box.style.background = "rgba(14, 165, 233, 0.15)";
+  box.style.border = "1px solid var(--accent)";
+  box.style.color = "#38bdf8";
+  box.textContent = "⏳ 正在发送迷你测试图像验证 API 连通性与密钥...";
+
+  try {
+    const payload = collectCloudFormPayload();
+    const res = await api("/api/cloud/test", "POST", payload);
+    box.style.background = "rgba(16, 185, 129, 0.16)";
+    box.style.border = "1px solid var(--success)";
+    box.style.color = "#34d399";
+    box.textContent = `✅ 连接成功！模型 [${res.model}] 响应正常：${res.reply_preview}`;
+  } catch (err) {
+    box.style.background = "rgba(239, 68, 68, 0.16)";
+    box.style.border = "1px solid var(--danger)";
+    box.style.color = "#fca5a5";
+    box.textContent = `❌ 连接失败：${err.message}`;
+  }
+}
+
+async function saveCloudApiOnly() {
+  try {
+    const payload = collectCloudFormPayload();
+    const saved = await api("/api/cloud/config", "POST", payload);
+    document.getElementById("cloudApiKeyInput").value = saved.api_key_masked || "";
+    showToast("💾 云端 API 配置已保存在本机！");
+  } catch (err) {
+    showToast("保存失败: " + err.message);
+  }
+}
+
+async function saveAndRunCloudEnhance() {
+  if (!state.sessionId) {
+    return showToast("请先导入或选择一个照片批次！");
+  }
+  if (state.students.length === 0) {
+    return showToast("请先点选几张定妆照建档（或先点一次“✨ 自动发现人物”），云端大模型才能对照人物特征进行精修！", 4500);
+  }
+  try {
+    const payload = collectCloudFormPayload();
+    await api("/api/cloud/config", "POST", payload);
+    const scope = document.getElementById("cloudScopeSelect").value;
+    closeModal("cloudModal");
+
+    const { job_id } = await api(`/api/sessions/${state.sessionId}/cloud-enhance`, "POST", { scope });
+    const res = await waitJob(job_id, "☁️ 云端多模态视觉大模型正在精修冲浪照片...");
+    await loadSession(state.sessionId, false);
+    if (res.queries_sent === 0) {
+      showToast(res.message || "当前没有需要精修的疑难照片", 4000);
+    } else {
+      showToast(
+        `☁️ 云端精修完成！仅请求 ${res.batches_called} 批拼图（共分析 ${res.queries_sent} 组代表帧），自动更新归类 ${res.photos_updated} 张照片！`,
+        5600
+      );
+    }
+  } catch (err) {
+    showToast("云端增强识别失败: " + err.message, 4800);
+  }
+}
+
+// ==================== 新增 5：多轮检测效果持续评测实验室 (Benchmark Lab) ====================
+
+let _benchDataCache = { suites: [], active_suite_id: null, runs: [] };
+let _activeBenchRunId = null;
+
+async function openBenchmarkModal(suiteId = null) {
+  openModal("benchmarkModal");
+  await refreshBenchmarkView(suiteId);
+}
+
+async function refreshBenchmarkView(suiteId = null) {
+  try {
+    const url = suiteId ? `/api/benchmarks?suite_id=${suiteId}` : "/api/benchmarks";
+    const data = await api(url);
+    _benchDataCache = data;
+
+    const sel = document.getElementById("benchSuiteSelect");
+    if (!data.suites.length) {
+      sel.innerHTML = `<option value="">-- 尚无标准答案集，请先点右侧“将当前批次存为标准答案集” --</option>`;
+      document.getElementById("benchRunsTableWrap").innerHTML =
+        `<div style="padding:28px; text-align:center; font-size:13px; color:var(--text-muted);">把当前已分拣核对好的照片存为“标准答案集”后，即可在此无限次跑多轮参数/模型对比测试！</div>`;
+      document.getElementById("benchRunDetailBox").style.display = "none";
+      return;
+    }
+
+    sel.innerHTML = data.suites
+      .map(
+        (s) =>
+          `<option value="${s.id}" ${s.id === data.active_suite_id ? "selected" : ""}>#${s.id} ${escapeHtml(s.name)} (${s.labeled_photo_count}/${s.photo_count}张已标 · ${s.student_count}人)</option>`
+      )
+      .join("");
+
+    renderBenchmarkRunsTable(data.runs || []);
+  } catch (err) {
+    showToast("加载评测数据失败: " + err.message);
+  }
+}
+
+function onBenchSuiteChange() {
+  const sid = Number(document.getElementById("benchSuiteSelect").value);
+  if (sid) refreshBenchmarkView(sid);
+}
+
+async function createBenchmarkFromCurrent() {
+  if (!state.sessionId) {
+    return showToast("请先打开一个已归类核对好的照片批次");
+  }
+  const anchors_per_student = parseInt(document.getElementById("benchAnchorsCount").value, 10) || 1;
+  const defaultName = `${state.session ? state.session.name : "冲浪批次"}_标准答案`;
+  const suite_name = prompt("为这套评测标准答案集起个名字：", defaultName);
+  if (suite_name === null) return;
+
+  try {
+    const res = await api("/api/benchmarks/create", "POST", {
+      session_id: state.sessionId,
+      suite_name,
+      anchors_per_student,
+    });
+    showToast(`📌 已冻结创建标准答案集 [${res.name}]（含 ${res.labeled_photo_count} 张标准答案）！`);
+    await refreshBenchmarkView(res.suite_id);
+  } catch (err) {
+    showToast("创建标准答案集失败: " + err.message, 4200);
+  }
+}
+
+async function submitSingleBenchRun() {
+  const suiteId = Number(document.getElementById("benchSuiteSelect").value);
+  if (!suiteId) {
+    return showToast("请先点击右上角“📌 将当前批次存为新标准答案集”！");
+  }
+  const engine_mode = document.getElementById("benchEngineMode").value;
+  const burst_gap_sec = parseFloat(document.getElementById("benchBurstGap").value) || 2.5;
+  const face_high_thresh = parseFloat(document.getElementById("benchFaceThresh").value) || 0.42;
+  const enable_clothing_fallback = document.getElementById("benchClothEnable").value === "1";
+  const round_label = document.getElementById("benchRoundLabel").value.trim();
+
+  try {
+    const { job_id } = await api(`/api/benchmarks/${suiteId}/run`, "POST", {
+      round_label,
+      engine_mode,
+      burst_gap_sec,
+      face_high_thresh,
+      enable_clothing_fallback,
+    });
+    const res = await waitJob(job_id, "🧪 正在隔离沙盒中运行盲测与准确率核算...");
+    document.getElementById("benchRoundLabel").value = "";
+    _activeBenchRunId = res.run_id;
+    await refreshBenchmarkView(suiteId);
+    showToast(
+      `评测完成！精确率 ${res.metrics.precision_pct}% | 召回率 ${res.metrics.recall_pct}% | F1 综合分 ${res.metrics.f1_pct}%`,
+      4500
+    );
+  } catch (err) {
+    showToast("评测运行失败: " + err.message, 4500);
+  }
+}
+
+async function submitBenchSweep() {
+  const suiteId = Number(document.getElementById("benchSuiteSelect").value);
+  if (!suiteId) {
+    return showToast("请先点击右上角“📌 将当前批次存为新标准答案集”！");
+  }
+  try {
+    const { job_id } = await api(`/api/benchmarks/${suiteId}/sweep`, "POST");
+    const res = await waitJob(job_id, "⚡ 正在自动连跑 4 轮参数对比实验...");
+    await refreshBenchmarkView(suiteId);
+    showToast(`🏆 4轮自动寻优完成！最高 F1=${res.best_f1_pct}% (${res.best_round})`, 5500);
+  } catch (err) {
+    showToast("自动寻优失败: " + err.message, 4500);
+  }
+}
+
+function renderBenchmarkRunsTable(runs) {
+  const wrap = document.getElementById("benchRunsTableWrap");
+  const detailBox = document.getElementById("benchRunDetailBox");
+  if (!runs.length) {
+    wrap.innerHTML = `<div style="padding:22px; text-align:center; font-size:12px; color:var(--text-muted);">该基准集还没有评测记录，点击上方“▶️ 跑一轮评测”或“⚡ 4轮自动寻优”立即生成成绩单！</div>`;
+    detailBox.style.display = "none";
+    return;
+  }
+
+  if (!_activeBenchRunId || !runs.some((r) => r.id === _activeBenchRunId)) {
+    _activeBenchRunId = runs[0].id;
+  }
+  const bestF1 = Math.max(...runs.map((r) => r.metrics.f1_pct || 0));
+
+  let rowsHtml = runs
+    .map((r, idx) => {
+      const m = r.metrics;
+      const isAct = r.id === _activeBenchRunId;
+      const isBest = m.f1_pct === bestF1 && runs.length > 1;
+      // 与上一轮（时间更早的一行 runs[idx+1]）对比 F1 涨跌
+      let deltaHtml = "";
+      if (idx + 1 < runs.length) {
+        const diff = +(m.f1_pct - runs[idx + 1].metrics.f1_pct).toFixed(1);
+        if (diff > 0) deltaHtml = `<span style="color:#34d399; font-size:11px; margin-left:4px;">↑+${diff}%</span>`;
+        else if (diff < 0) deltaHtml = `<span style="color:#f87171; font-size:11px; margin-left:4px;">↓${diff}%</span>`;
+      }
+      return `
+        <tr class="bench-row ${isAct ? "active" : ""}" onclick="selectBenchmarkRun(${r.id})">
+          <td>
+            ${isBest ? "🏆 " : ""}<strong>${escapeHtml(r.round_label)}</strong>
+            <span style="color:var(--text-muted); font-size:11px; margin-left:6px;">${escapeHtml(r.created_str)}</span>
+          </td>
+          <td><strong style="color:#38bdf8;">${m.precision_pct}%</strong></td>
+          <td><strong style="color:#a78bfa;">${m.recall_pct}%</strong></td>
+          <td><strong style="color:#34d399; font-size:13px;">${m.f1_pct}%</strong>${deltaHtml}</td>
+          <td>${m.exact_match_pct}%</td>
+          <td style="color:${m.error_count > 0 ? "#fca5a5" : "#34d399"};">${m.error_count} 张</td>
+          <td>${r.duration_sec}s</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  wrap.innerHTML = `
+    <table class="bench-table">
+      <thead>
+        <tr>
+          <th>轮次实验名称</th>
+          <th title="分给学员的照片里真正分对的比例（越高越不会发错人）">精确率(防错)</th>
+          <th title="属于学员的所有照片被成功抓回的比例（越高越不漏片）">召回率(防漏)</th>
+          <th>F1 综合得分</th>
+          <th>整图一致率</th>
+          <th>错题数</th>
+          <th>耗时</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+  `;
+
+  const selectedRun = runs.find((r) => r.id === _activeBenchRunId) || runs[0];
+  renderBenchmarkRunDetails(selectedRun);
+}
+
+function selectBenchmarkRun(runId) {
+  _activeBenchRunId = runId;
+  renderBenchmarkRunsTable(_benchDataCache.runs || []);
+}
+
+function renderBenchmarkRunDetails(run) {
+  const detailBox = document.getElementById("benchRunDetailBox");
+  detailBox.style.display = "block";
+  const m = run.metrics;
+  const chs = m.channels || {};
+
+  document.getElementById("benchChannelsBar").innerHTML = Object.values(chs)
+    .map((c) => {
+      const pTxt = c.precision_pct !== null ? `${c.precision_pct}%` : "未触发";
+      return `<span class="badge" style="padding:4px 10px; font-size:12px; color:#e2e8f0;">${escapeHtml(c.label)}：<strong>${c.correct}/${c.total}</strong> (${pTxt})</span>`;
+    })
+    .join("");
+
+  const errs = run.errors || [];
+  document.getElementById("benchErrorHeader").textContent =
+    errs.length > 0
+      ? `📸 【${run.round_label}】错题本明细（共 ${m.error_count} 张差异照片，直观查看漏认或误分原因）：`
+      : `🎉 【${run.round_label}】零错题！盲测照片全部 100% 命中标准答案！`;
+
+  document.getElementById("benchErrorsGrid").innerHTML = errs
+    .map(
+      (e) => `
+        <div class="bench-err-card">
+          <img loading="lazy" src="${escapeHtml(e.thumb_url)}" alt="${escapeHtml(e.stem)}" />
+          <div style="padding:6px 8px; display:flex; flex-direction:column; gap:3px;">
+            <div style="display:flex; justify-content:space-between;">
+              <strong>${escapeHtml(e.stem)} (#${e.burst_id})</strong>
+              <span style="color:#f87171; font-weight:700;">${escapeHtml(e.error_type)}</span>
+            </div>
+            <div style="color:#34d399;">✅ 应为：${escapeHtml(e.gt_names.join("、") || "无(未归类)")}</div>
+            <div style="color:#fbbf24;">❌ 预测：${escapeHtml(e.pred_names.join("、") || "未归类")}</div>
+          </div>
+        </div>
+      `
+    )
+    .join("");
+}
+
+// ==================== 新增 6：多场景一键切换 & 中场少片防漏拍均衡预警 ====================
+
+function renderSceneSelectors() {
+  const scenes = (state.systemInfo && state.systemInfo.scenes) || [];
+  if (!scenes.length) return;
+  const optsHtml = scenes
+    .map((sc) => `<option value="${escapeHtml(sc.id)}">${escapeHtml(sc.name)}</option>`)
+    .join("");
+
+  const scanSel = document.getElementById("scanSceneSelect");
+  if (scanSel) scanSel.innerHTML = optsHtml;
+  const tbSel = document.getElementById("toolbarSceneSelect");
+  if (tbSel) {
+    tbSel.innerHTML = optsHtml;
+    if (state.session && state.session.scene_type) {
+      tbSel.value = state.session.scene_type;
+    }
+  }
+}
+
+function onScanSceneChange() {
+  const scenes = (state.systemInfo && state.systemInfo.scenes) || [];
+  const val = document.getElementById("scanSceneSelect").value;
+  const sc = scenes.find((x) => x.id === val);
+  if (sc) {
+    document.getElementById("scanBurstGap").value = sc.default_burst_gap || 2.5;
+    document.getElementById("scanTargetPhotos").value = sc.default_target_photos || 15;
+  }
+}
+
+async function onToolbarSceneChange() {
+  if (!state.sessionId) return;
+  const scene_type = document.getElementById("toolbarSceneSelect").value;
+  try {
+    const res = await api(`/api/sessions/${state.sessionId}/settings`, "PUT", { scene_type });
+    await loadSession(state.sessionId, true);
+    const scName = (state.sceneProfile && state.sceneProfile.name) || scene_type;
+    showToast(
+      res.scene_changed
+        ? `已切换至 [${scName}] 识别策略！点击顶部“🚀 本地分拣”或“☁️ 云端AI”即可按新场景规则重算`
+        : `当前场景：${scName}`,
+      4200
+    );
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function openQuotaWarningModal() {
+  if (!state.sessionId) return showToast("请先导入照片批次");
+  const minTarget = (state.stats && state.stats.min_target_photos) || 15;
+  document.getElementById("quotaTargetInput").value = minTarget;
+  renderQuotaList();
+  openModal("quotaWarningModal");
+}
+
+function renderQuotaList() {
+  const minTarget = (state.stats && state.stats.min_target_photos) || 15;
+  const banner = document.getElementById("quotaSummaryBanner");
+  const listWrap = document.getElementById("quotaListContainer");
+  const clsMap = new Map(state.classes.map((c) => [c.id, c]));
+
+  const payingStudents = state.students.filter((s) => !s.is_staff);
+  const staffList = state.students.filter((s) => s.is_staff);
+  const lowList = payingStudents.filter((s) => s.photo_count < minTarget);
+
+  if (payingStudents.length === 0) {
+    banner.style.background = "rgba(148,163,184,0.14)";
+    banner.style.color = "#cbd5e1";
+    banner.textContent = "当前还没有学员数据，请先运行自动发现人物或建立学员档案。";
+    listWrap.innerHTML = "";
+    return;
+  }
+
+  if (lowList.length > 0) {
+    banner.style.background = "rgba(239, 68, 68, 0.16)";
+    banner.style.border = "1px solid rgba(239, 68, 68, 0.45)";
+    banner.style.color = "#fca5a5";
+    banner.innerHTML = `⚠️ <strong>防漏拍预警</strong>：共有 <strong>${lowList.length}</strong> 位学员出片不足 ${minTarget} 张（中场休息请优先补拍下方标红学员）！`;
+  } else {
+    banner.style.background = "rgba(16, 185, 129, 0.16)";
+    banner.style.border = "1px solid rgba(16, 185, 129, 0.45)";
+    banner.style.color = "#34d399";
+    banner.innerHTML = `🎉 <strong>全员出片达标</strong>：所有 ${payingStudents.length} 位学员均已满 ${minTarget} 张以上，无漏拍风险！`;
+  }
+
+  const ordered = [
+    ...[...payingStudents].sort((a, b) => a.photo_count - b.photo_count),
+    ...staffList,
+  ];
+
+  listWrap.innerHTML = ordered
+    .map((s) => {
+      const cls = s.class_id ? clsMap.get(s.class_id) : null;
+      const clsLabel = cls ? [cls.coach_name, cls.name].filter(Boolean).join("·") : "未分班";
+      const avUrl = s.avatar_url || s.best_photo_url || "";
+      const pct = Math.min(100, Math.round((s.photo_count / Math.max(1, minTarget)) * 100));
+      const barColor = s.is_staff ? "#64748b" : s.is_low_photo ? "#ef4444" : "#10b981";
+      const statusHtml = s.is_staff
+        ? `<span style="color:#94a3b8;">🧢 教练/老师 (免预警 · ${s.photo_count}张)</span>`
+        : s.is_low_photo
+        ? `<strong style="color:#fca5a5;">⚠️ 仅 ${s.photo_count}/${minTarget} 张 (还差 ${s.shortfall} 张)</strong>`
+        : `<strong style="color:#34d399;">✓ 已拍 ${s.photo_count} 张 (达标)</strong>`;
+
+      return `
+        <div style="display:flex; align-items:center; gap:10px; background:var(--bg-app); border:1px solid ${s.is_low_photo ? "rgba(239,68,68,0.45)" : "var(--border)"}; padding:8px 10px; border-radius:8px;">
+          ${
+            avUrl
+              ? `<img class="qp-avatar" style="cursor:zoom-in;" src="${escapeHtml(avUrl)}" onclick="closeModal('quotaWarningModal'); openAvatarZoomModal(${s.id})" />`
+              : `<div class="qp-avatar" style="display:flex;align-items:center;justify-content:center;font-weight:700;">${escapeHtml(s.name.slice(0, 1))}</div>`
+          }
+          <div style="flex:1; min-width:0;">
+            <div style="display:flex; justify-content:space-between; font-size:13px; margin-bottom:4px;">
+              <strong>${escapeHtml(s.name)} <span style="font-weight:400; font-size:11px; color:var(--text-muted);">(${escapeHtml(clsLabel)})</span></strong>
+              ${statusHtml}
+            </div>
+            <div class="progress-track" style="height:6px;">
+              <div style="height:100%; width:${pct}%; background:${barColor}; border-radius:99px;"></div>
+            </div>
+          </div>
+          <button class="btn btn-sm" title="切换该角色是否为教练/工作人员" onclick="toggleStudentStaffRole(${s.id}, ${!s.is_staff})">
+            ${s.is_staff ? "改回学员" : "设为教练"}
+          </button>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function saveQuotaTarget() {
+  if (!state.sessionId) return;
+  const min_target_photos = Math.max(1, parseInt(document.getElementById("quotaTargetInput").value, 10) || 15);
+  try {
+    await api(`/api/sessions/${state.sessionId}/settings`, "PUT", { min_target_photos });
+    await loadSession(state.sessionId, true);
+    renderQuotaList();
+    showToast(`🎯 已将单人防漏拍达标线更新为 ${min_target_photos} 张`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function toggleStudentStaffRole(studentId, makeStaff) {
+  try {
+    await api(`/api/students/${studentId}`, "PUT", { is_staff: makeStaff });
+    await loadSession(state.sessionId, true);
+    renderQuotaList();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function copyShortfallReport() {
+  const minTarget = (state.stats && state.stats.min_target_photos) || 15;
+  const paying = state.students.filter((s) => !s.is_staff).sort((a, b) => a.photo_count - b.photo_count);
+  const low = paying.filter((s) => s.photo_count < minTarget);
+  const ok = paying.filter((s) => s.photo_count >= minTarget);
+
+  const lines = [
+    `📸 【${state.session ? state.session.name : "当前场次"}】中场出片均衡统计（达标线 ${minTarget} 张/人）`,
+  ];
+  if (low.length > 0) {
+    lines.push(`⚠️ 需重点补拍 (${low.length}人)：` + low.map((s) => `${s.name}(仅${s.photo_count}张,差${s.shortfall}张)`).join("、"));
+  } else {
+    lines.push(`🎉 全员均已达标（满 ${minTarget} 张）！`);
+  }
+  if (ok.length > 0) {
+    lines.push(`✅ 已达标 (${ok.length}人)：` + ok.map((s) => `${s.name}(${s.photo_count}张)`).join("、"));
+  }
+
+  const txt = lines.join("\n");
+  try {
+    await navigator.clipboard.writeText(txt);
+    showToast("📋 补拍提醒清单已复制到剪贴板，可直接粘贴发给摄影师/教练微信群！");
+  } catch (_) {
+    prompt("请复制以下补拍提醒清单：", txt);
+  }
+}

@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -23,8 +23,25 @@ from app.ai_engine import (
     auto_cluster_unknown_faces,
     bind_anchor_photo_to_student,
     check_models_ready,
+    learn_reference_image_bytes_for_student,
+)
+from app.auth_service import (
+    admin_generate_cdkeys,
+    admin_get_dashboard,
+    check_and_consume_export_quota,
+    get_client_auth_status,
+    init_auth_sandbox_tables,
+    login_with_email_code,
+    login_with_wechat_code,
+    logout_current_user,
+    redeem_cdkey_for_current_user,
+    save_auth_backend_config,
+    send_email_login_code,
+    simulate_wechat_mp_login_code,
+    unbind_user_device,
 )
 from app.benchmark import (
+    create_benchmark_from_folder,
     create_benchmark_from_session,
     init_benchmark_tables,
     list_benchmarks_and_runs,
@@ -223,7 +240,9 @@ class ExportRequest(BaseModel):
     create_zip: bool = False
     include_unassigned: bool = False
     include_unconfirmed: bool = True
+    include_staff_folders: bool = False
     resize_max_px: int = 0
+    lang: str = "zh"
 
 
 class FolderActionRequest(BaseModel):
@@ -250,8 +269,17 @@ def serve_benchmark_page() -> FileResponse:
     return FileResponse(str(bench_file))
 
 
+@app.get("/admin")
+def serve_admin_page() -> FileResponse:
+    admin_file = STATIC_DIR / "admin.html"
+    if not admin_file.exists():
+        raise HTTPException(status_code=404, detail="发卡管理台页面未找到")
+    return FileResponse(str(admin_file))
+
+
 @app.get("/api/system/info")
 def api_system_info() -> dict[str, Any]:
+    init_auth_sandbox_tables()
     with get_conn() as conn:
         sessions = [
             dict(r)
@@ -262,6 +290,7 @@ def api_system_info() -> dict[str, Any]:
         "baidu_dirs": detect_baidu_netdisk_dirs(),
         "models": check_models_ready(),
         "cloud_configured": bool(get_public_cloud_config().get("has_key")),
+        "auth": get_client_auth_status(force_online=False),
         "scenes": list_scene_profiles(),
         "board_presets": [
             {"key": k, "label": v["label"]} for k, v in BOARD_COLOR_PRESETS.items()
@@ -743,6 +772,18 @@ def api_update_student(student_id: int, req: StudentUpdateRequest) -> dict[str, 
     return dict(updated)
 
 
+@app.post("/api/students/{student_id}/upload-reference")
+async def api_upload_student_reference(student_id: int, file: UploadFile = File(...)) -> dict[str, Any]:
+    """上传外部参考定妆图（手机报名照/正脸自拍/全身防晒服穿搭照）到指定角色档案。"""
+    img_bytes = await file.read()
+    if len(img_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="单张参考图请勿超过 25MB")
+    try:
+        return learn_reference_image_bytes_for_student(student_id=student_id, img_bytes=img_bytes)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.delete("/api/students/{student_id}")
 def api_delete_student(student_id: int) -> dict[str, bool]:
     with get_conn() as conn:
@@ -1109,7 +1150,37 @@ def api_confirm_all_review(session_id: int, student_id: int | None = None) -> di
 
 
 @app.post("/api/sessions/{session_id}/export")
-def api_export_session(session_id: int, req: ExportRequest) -> dict[str, str]:
+def api_export_session(session_id: int, req: ExportRequest) -> dict[str, Any]:
+    # 计算本次实际将要导出的去重照片张数（默认跳过纯教练个人照，同框照随学员正常导出）
+    with get_conn() as conn:
+        total_in_sess = int(
+            conn.execute("SELECT COUNT(*) FROM photos WHERE session_id = ?", (session_id,)).fetchone()[0]
+        )
+        if req.include_unassigned:
+            need_export_cnt = total_in_sess
+        else:
+            review_sql = "" if req.include_unconfirmed else " AND pt.needs_review = 0"
+            staff_sql = "" if req.include_staff_folders else " AND st.is_staff = 0"
+            need_export_cnt = int(
+                conn.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT pt.photo_id)
+                    FROM photo_tags pt
+                    JOIN students st ON st.id = pt.student_id
+                    WHERE pt.session_id = ?{review_sql}{staff_sql}
+                    """,
+                    (session_id,),
+                ).fetchone()[0]
+            )
+
+    if need_export_cnt <= 0:
+        raise HTTPException(status_code=400, detail="当前没有符合条件的可导出学员照片（请先完成人物分拣）")
+
+    try:
+        quota_res = check_and_consume_export_quota(need_export_cnt)
+    except PermissionError as pe:
+        raise HTTPException(status_code=402, detail=str(pe))
+
     def task(progress_cb: Any) -> dict[str, Any]:
         return export_session_packages(
             session_id=session_id,
@@ -1118,12 +1189,14 @@ def api_export_session(session_id: int, req: ExportRequest) -> dict[str, str]:
             create_zip=req.create_zip,
             include_unassigned=req.include_unassigned,
             include_unconfirmed=req.include_unconfirmed,
+            include_staff_folders=req.include_staff_folders,
             resize_max_px=req.resize_max_px,
+            lang=req.lang,
             progress_cb=progress_cb,
         )
 
     jid = create_bg_job("export", "按教练课堂与学员打包导出照片", task)
-    return {"job_id": jid}
+    return {"job_id": jid, "quota": quota_res}
 
 
 # ==================== 第三方通用云端视觉大模型增强识别 ====================
@@ -1187,12 +1260,24 @@ class BenchmarkCreateRequest(BaseModel):
     anchors_per_student: int = 1
 
 
+class BenchmarkImportFolderRequest(BaseModel):
+    folder_dir: str
+    suite_name: str = ""
+    anchors_per_student: int = 1
+    scene_type: str = "surf"
+
+
 class BenchmarkRunRequest(BaseModel):
     round_label: str = ""
     engine_mode: str = "local"  # 'local' | 'hybrid_cloud'
     burst_gap_sec: float = 2.5
     face_high_thresh: float = 0.42
     enable_clothing_fallback: bool = True
+    ignore_staff: bool = True
+
+
+class BenchmarkSweepRequest(BaseModel):
+    ignore_staff: bool = True
 
 
 @app.get("/api/benchmarks")
@@ -1212,6 +1297,25 @@ def api_create_benchmark(req: BenchmarkCreateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/api/benchmarks/import-folder")
+def api_import_benchmark_folder(req: BenchmarkImportFolderRequest) -> dict[str, str]:
+    folder_dir = (req.folder_dir or "").strip()
+    if not folder_dir:
+        raise HTTPException(status_code=400, detail="请先选择标准答案照片文件夹路径")
+
+    def task(progress_cb: Any) -> dict[str, Any]:
+        return create_benchmark_from_folder(
+            folder_dir=folder_dir,
+            suite_name=req.suite_name,
+            anchors_per_student=req.anchors_per_student,
+            scene_type=req.scene_type,
+            progress_cb=progress_cb,
+        )
+
+    jid = create_bg_job("benchmark_import_folder", "正在导入已分类标准答案文件夹并提取全量特征", task)
+    return {"job_id": jid}
+
+
 @app.post("/api/benchmarks/{suite_id}/run")
 def api_run_benchmark_round(suite_id: int, req: BenchmarkRunRequest) -> dict[str, str]:
     def task(progress_cb: Any) -> dict[str, Any]:
@@ -1222,6 +1326,7 @@ def api_run_benchmark_round(suite_id: int, req: BenchmarkRunRequest) -> dict[str
             burst_gap_sec=req.burst_gap_sec,
             face_high_thresh=req.face_high_thresh,
             enable_clothing_fallback=req.enable_clothing_fallback,
+            ignore_staff=req.ignore_staff,
             progress_cb=progress_cb,
         )
 
@@ -1230,9 +1335,11 @@ def api_run_benchmark_round(suite_id: int, req: BenchmarkRunRequest) -> dict[str
 
 
 @app.post("/api/benchmarks/{suite_id}/sweep")
-def api_run_benchmark_sweep(suite_id: int) -> dict[str, str]:
+def api_run_benchmark_sweep(suite_id: int, req: BenchmarkSweepRequest | None = None) -> dict[str, str]:
+    ignore_staff = True if req is None else bool(req.ignore_staff)
+
     def task(progress_cb: Any) -> dict[str, Any]:
-        return run_parameter_sweep(suite_id=suite_id, progress_cb=progress_cb)
+        return run_parameter_sweep(suite_id=suite_id, ignore_staff=ignore_staff, progress_cb=progress_cb)
 
     jid = create_bg_job("benchmark_sweep", "正在自动执行 4 轮多参数对比寻优实验", task)
     return {"job_id": jid}
@@ -1243,3 +1350,146 @@ def api_delete_benchmark(suite_id: int) -> dict[str, bool]:
     with get_conn() as conn:
         conn.execute("DELETE FROM benchmark_suites WHERE id = ?", (suite_id,))
     return {"ok": True}
+
+
+# ==================== 微信公众号动态验证码登录 & 兑换码(CDKey)充值系统 ====================
+
+
+class WeChatSimulateCodeRequest(BaseModel):
+    wechat_user_tag: str = "surfer_photographer_01"
+
+
+class WeChatCodeLoginRequest(BaseModel):
+    code: str
+
+
+class EmailSendCodeRequest(BaseModel):
+    email: str
+
+
+class EmailVerifyLoginRequest(BaseModel):
+    email: str
+    code: str
+
+
+class RedeemCdkeyRequest(BaseModel):
+    cdkey: str
+
+
+class UnbindDeviceRequest(BaseModel):
+    machine_id: str
+
+
+class AdminDashboardRequest(BaseModel):
+    supabase_service_key: str = ""
+
+
+class AdminGenerateCdkeysRequest(BaseModel):
+    count: int = 10
+    add_days: int = 30
+    add_credits: int = 0
+    plan_name: str = "冲浪旺季月卡"
+    batch_tag: str = ""
+    supabase_service_key: str = ""
+
+
+class AdminAuthConfigUpdateRequest(BaseModel):
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    wechat_mp_name: str = "冲浪分片助手公众号"
+    wechat_qr_image_url: str = ""
+    wechat_reply_keyword: str = "登录"
+    free_trial_export_limit: int = 20
+    purchase_tip: str = ""
+    bundle_for_exe: bool = False
+
+
+@app.get("/api/auth/status")
+def api_get_auth_status(force_online: bool = False) -> dict[str, Any]:
+    return get_client_auth_status(force_online=force_online)
+
+
+@app.post("/api/auth/simulate-mp-code")
+def api_simulate_mp_code(req: WeChatSimulateCodeRequest) -> dict[str, Any]:
+    try:
+        return simulate_wechat_mp_login_code(req.wechat_user_tag)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/login")
+def api_auth_login(req: WeChatCodeLoginRequest) -> dict[str, Any]:
+    try:
+        return login_with_wechat_code(req.code)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/email/send-code")
+def api_auth_email_send_code(req: EmailSendCodeRequest) -> dict[str, Any]:
+    try:
+        return send_email_login_code(req.email)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/email/login")
+def api_auth_email_login(req: EmailVerifyLoginRequest) -> dict[str, Any]:
+    try:
+        return login_with_email_code(req.email, req.code)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/redeem")
+def api_auth_redeem(req: RedeemCdkeyRequest) -> dict[str, Any]:
+    try:
+        return redeem_cdkey_for_current_user(req.cdkey)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/unbind-device")
+def api_auth_unbind_device(req: UnbindDeviceRequest) -> dict[str, Any]:
+    try:
+        return unbind_user_device(req.machine_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout() -> dict[str, Any]:
+    return logout_current_user()
+
+
+@app.post("/api/admin/dashboard")
+def api_admin_dashboard(req: AdminDashboardRequest) -> dict[str, Any]:
+    try:
+        return admin_get_dashboard(supabase_service_key=req.supabase_service_key)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/admin/generate-cdkeys")
+def api_admin_generate_cdkeys(req: AdminGenerateCdkeysRequest) -> dict[str, Any]:
+    try:
+        return admin_generate_cdkeys(
+            count=req.count,
+            add_days=req.add_days,
+            add_credits=req.add_credits,
+            plan_name=req.plan_name,
+            batch_tag=req.batch_tag,
+            supabase_service_key=req.supabase_service_key,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/admin/auth-config")
+def api_admin_save_auth_config(req: AdminAuthConfigUpdateRequest) -> dict[str, Any]:
+    try:
+        payload = req.model_dump()
+        bundle = bool(payload.pop("bundle_for_exe", False))
+        return save_auth_backend_config(payload, bundle_for_exe=bundle)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))

@@ -18,6 +18,7 @@ import sys
 
 from app.benchmark import (
     REPORTS_DIR,
+    create_benchmark_from_folder,
     create_benchmark_from_session,
     export_markdown_report,
     init_benchmark_tables,
@@ -31,6 +32,7 @@ from app.database import get_conn, init_db
 def main() -> None:
     parser = argparse.ArgumentParser(description="冲浪人像识别多轮持续检测与评测 Pipeline")
     parser.add_argument("--suite-id", type=int, default=0, help="指定评测基准集 ID（默认取最新基准集）")
+    parser.add_argument("--import-folder", type=str, default="", help="直接从已按人物分好子文件夹的标准答案目录构建新评测基准集")
     parser.add_argument("--init-latest", action="store_true", help="若尚无基准集（或显式指定），从最新照片批次冻结生成标准答案集")
     parser.add_argument("--anchors", type=int, default=1, help="生成基准集时每位学员抽取的已知定妆锚点照张数 (默认 1)")
     parser.add_argument("--sweep", action="store_true", help="自动连跑 4 组典型参数网格对比寻优")
@@ -47,7 +49,18 @@ def main() -> None:
     data = list_benchmarks_and_runs(args.suite_id or None)
     suite_id = args.suite_id or data["active_suite_id"]
 
-    if args.init_latest or not suite_id:
+    if args.import_folder:
+        print(f"📂 正在从本地标准答案目录 [{args.import_folder}] 构建评测基准集...")
+        created = create_benchmark_from_folder(
+            folder_dir=args.import_folder,
+            anchors_per_student=args.anchors,
+            progress_cb=lambda cur, tot, msg: print(f"  [{cur}%] {msg}"),
+        )
+        suite_id = created["suite_id"]
+        print(
+            f"✅ 已导入创建基准集 #{suite_id}: {created['name']}（共 {created['photo_count']} 张去重照片，已标注 {created['labeled_photo_count']} 张，{created['student_count']} 位人物）\n"
+        )
+    elif args.init_latest or not suite_id:
         with get_conn() as conn:
             latest_sess = conn.execute("SELECT id, name, photo_count FROM sessions ORDER BY id DESC LIMIT 1").fetchone()
         if not latest_sess:

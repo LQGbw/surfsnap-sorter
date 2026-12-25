@@ -33,7 +33,9 @@ async function api(url, method = "GET", body = null) {
   const resp = await fetch(url, opts);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.detail || `请求失败 (${resp.status})`);
+    const err = new Error(data.detail || `请求失败 (${resp.status})`);
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -65,9 +67,12 @@ function escapeHtml(s) {
 // ==================== 初始化与系统探测 ====================
 
 async function initApp() {
+  if (window.applyStaticI18n) window.applyStaticI18n();
   try {
     const info = await api("/api/system/info");
     state.systemInfo = info;
+    state.auth = info.auth || null;
+    renderAuthTopbarBadge();
     renderSessionDropdown(info.sessions || []);
     renderSceneSelectors();
     renderDriveChips();
@@ -107,14 +112,15 @@ async function initApp() {
 
 function renderSessionDropdown(sessions) {
   const sel = document.getElementById("sessionSelect");
+  const isEn = window.currentLang === "en";
   if (!sessions.length) {
-    sel.innerHTML = `<option value="">-- 请先导入相机卡或照片目录 --</option>`;
+    sel.innerHTML = `<option value="">${escapeHtml(window.t("dyn_no_session_opt"))}</option>`;
     return;
   }
   sel.innerHTML = sessions
     .map(
       (s) =>
-        `<option value="${s.id}" ${s.id === state.sessionId ? "selected" : ""}>${escapeHtml(s.name)} (${s.photo_count}张)</option>`
+        `<option value="${s.id}" ${s.id === state.sessionId ? "selected" : ""}>${escapeHtml(s.name)} (${s.photo_count}${isEn ? "" : "张"})</option>`
     )
     .join("");
 }
@@ -123,7 +129,7 @@ function renderDriveChips() {
   const wrap = document.getElementById("cameraDrivesList");
   const drives = (state.systemInfo && state.systemInfo.camera_drives) || [];
   if (!drives.length) {
-    wrap.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">暂未检测到插入的相机 SD 卡，可直接点击下方“浏览...”选择电脑上的照片目录</span>`;
+    wrap.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">${escapeHtml(window.t("dyn_no_sd_card"))}</span>`;
     return;
   }
   wrap.innerHTML = drives
@@ -142,14 +148,23 @@ function renderDriveChips() {
 
 function renderBaiduChips() {
   const wrap = document.getElementById("baiduDirsList");
-  const dirs = (state.systemInfo && state.systemInfo.baidu_dirs) || [];
+  const rawDirs = (state.systemInfo && state.systemInfo.baidu_dirs) || [];
+  const isEn = window.currentLang === "en";
+  // 英文模式优先把 Google Drive / Dropbox / OneDrive 排在最前；中文模式优先把百度网盘排在最前
+  const dirs = [...rawDirs].sort((a, b) => {
+    const score = (item) => {
+      if (isEn) return item.region === "global" ? 0 : item.region === "common" ? 1 : 2;
+      return item.region === "cn" ? 0 : item.region === "global" ? 1 : 2;
+    };
+    return score(a) - score(b);
+  });
   wrap.innerHTML = dirs
-    .map(
-      (d) =>
-        `<span class="chip" onclick="document.getElementById('exportTargetDir').value='${escapeHtml(d.path.replace(/\\/g, "\\\\"))}'">
-          ☁️ ${escapeHtml(d.label)}
-        </span>`
-    )
+    .map((d) => {
+      const lbl = isEn && d.label_en ? d.label_en : d.label;
+      return `<span class="chip" onclick="document.getElementById('exportTargetDir').value='${escapeHtml(d.path.replace(/\\/g, "\\\\"))}'">
+          ☁️ ${escapeHtml(lbl)}
+        </span>`;
+    })
     .join("");
   const input = document.getElementById("exportTargetDir");
   if (!input.value && dirs[0]) {
@@ -281,11 +296,12 @@ async function loadSession(sessionId, keepSelection = false) {
     const btnUndo = document.getElementById("btnUndo");
     if (btnUndo) {
       btnUndo.disabled = undoInfo.count === 0;
-      btnUndo.textContent = undoInfo.count > 0 ? `↩️ 撤销 (${undoInfo.count})` : "↩️ 撤销";
+      const uBase = window.t("btn_undo");
+      btnUndo.textContent = undoInfo.count > 0 ? `${uBase} (${undoInfo.count})` : uBase;
       btnUndo.title =
         undoInfo.count > 0
-          ? `撤销上一步：${undoInfo.last_action} (快捷键 Ctrl+Z)`
-          : "暂无可撤销操作 (快捷键 Ctrl+Z)";
+          ? `${uBase}: ${undoInfo.last_action} (Ctrl+Z)`
+          : "Ctrl+Z";
     }
 
     renderSidebar();
@@ -334,16 +350,17 @@ function renderSidebar() {
 
   const lowBadge = document.getElementById("cntLowPhoto");
   if (lowBadge) {
+    const isEn = window.currentLang === "en";
     const payingCount = state.students.filter((x) => !x.is_staff).length;
     if (!state.sessionId || payingCount === 0) {
       lowBadge.className = "badge";
-      lowBadge.textContent = `目标${st.min_target_photos || 15}张`;
+      lowBadge.textContent = isEn ? `Target ${st.min_target_photos || 15}` : `目标${st.min_target_photos || 15}张`;
     } else if (st.low_photo_students > 0) {
       lowBadge.className = "badge badge-danger";
-      lowBadge.textContent = `⚠️ ${st.low_photo_students}人不足${st.min_target_photos}张`;
+      lowBadge.textContent = window.t("dyn_low_badge", { n: st.low_photo_students });
     } else {
       lowBadge.className = "badge badge-ok";
-      lowBadge.textContent = `✓ 全员满${st.min_target_photos}张`;
+      lowBadge.textContent = window.t("dyn_all_met_badge", { n: st.min_target_photos });
     }
   }
 
@@ -407,7 +424,7 @@ function renderSidebar() {
         <div class="class-header">
           <div class="class-title-wrap">
             <span class="class-dot" style="background:#64748b"></span>
-            <span>未分班学员 (${unassignedStudents.length})</span>
+            <span>${escapeHtml(window.t("dyn_unassigned_class"))} (${unassignedStudents.length})</span>
           </div>
           <button class="icon-btn" onclick="openStudentModal(null, null)">＋人</button>
         </div>
@@ -450,7 +467,11 @@ function renderStudentRowHtml(s) {
   } else {
     reviewBadge = `<span class="badge badge-ok" title="出片已达标">${s.photo_count}</span>`;
   }
-  const subText = s.board_color_label || s.note || "";
+  const protoParts = [];
+  if (s.face_proto_count > 0) protoParts.push(`🙂×${s.face_proto_count}`);
+  if (s.cloth_proto_count > 0) protoParts.push(`👕×${s.cloth_proto_count}`);
+  if (s.board_proto_count > 0) protoParts.push(`🏄×${s.board_proto_count}`);
+  const subText = [protoParts.join(" "), s.board_color_label || s.note || ""].filter(Boolean).join(" · ");
 
   return `
     <div class="student-row ${isActive ? "active" : ""}"
@@ -538,15 +559,23 @@ function openStudentModal(studentId = null, defaultClassId = null) {
   const boardSel = document.getElementById("studentBoardColorSelect");
   boardSel.innerHTML = buildBoardColorOptionsHtml("-- 自动从海里照片识别冲浪板颜色 --");
 
+  const refInput = document.getElementById("studentRefFilesInput");
+  if (refInput) refInput.value = "";
+  const protoSum = document.getElementById("studentProtoSummary");
+
   const mergeSec = document.getElementById("mergeStudentSection");
   if (studentId) {
     const s = state.students.find((x) => x.id === studentId);
     if (!s) return;
-    document.getElementById("studentModalTitle").textContent = `编辑学员：${s.name}`;
+    document.getElementById("studentModalTitle").textContent = `编辑角色：${s.name}`;
     clsSel.value = s.class_id ? String(s.class_id) : "";
     boardSel.value = s.board_color || "";
     document.getElementById("studentNameInput").value = s.name;
     document.getElementById("studentNoteInput").value = s.note || "";
+    document.getElementById("studentIsStaffChk").checked = Boolean(s.is_staff);
+    if (protoSum) {
+      protoSum.textContent = `当前已学习样本：人脸 ${s.face_proto_count || 0} 张 · 衣着 ${s.cloth_proto_count || 0} 张 · 板色 ${s.board_proto_count || 0} 个（可继续选择新照片补充上传）`;
+    }
 
     const others = state.students.filter((x) => x.id !== studentId);
     if (others.length > 0) {
@@ -558,14 +587,52 @@ function openStudentModal(studentId = null, defaultClassId = null) {
       mergeSec.style.display = "none";
     }
   } else {
-    document.getElementById("studentModalTitle").textContent = "新建学员";
+    document.getElementById("studentModalTitle").textContent = "新建角色 / 学员（可同时上传参考定妆图）";
     clsSel.value = defaultClassId ? String(defaultClassId) : "";
     boardSel.value = "";
     document.getElementById("studentNameInput").value = "";
     document.getElementById("studentNoteInput").value = "";
+    document.getElementById("studentIsStaffChk").checked = false;
+    if (protoSum) {
+      protoSum.textContent = "定义好本场全部角色并上传参考图后，直接点击顶部「🚀 本地分拣」，AI 将严格按你定义的角色名单精准归类！";
+    }
     mergeSec.style.display = "none";
   }
   openModal("studentModal");
+}
+
+async function uploadReferenceFilesToStudent(studentId, fileList) {
+  let okCnt = 0;
+  let faceCnt = 0;
+  for (const f of fileList) {
+    const fd = new FormData();
+    fd.append("file", f);
+    const resp = await fetch(`/api/students/${studentId}/upload-reference`, {
+      method: "POST",
+      body: fd,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.detail || `上传参考图失败 (${resp.status})`);
+    }
+    okCnt += 1;
+    if (data.has_face) faceCnt += 1;
+  }
+  return { okCnt, faceCnt };
+}
+
+async function uploadRefFromZoom(inputEl) {
+  const sid = Number(document.getElementById("zoomStudentId").value);
+  if (!sid || !inputEl.files || !inputEl.files.length) return;
+  try {
+    const { okCnt, faceCnt } = await uploadReferenceFilesToStudent(sid, inputEl.files);
+    inputEl.value = "";
+    await loadSession(state.sessionId, true);
+    openAvatarZoomModal(sid);
+    showToast(`📸 已成功上传 ${okCnt} 张参考图（检出清晰人脸 ${faceCnt} 张 + 衣着特征）！现在点「🚀 本地分拣」识别更准`, 4500);
+  } catch (err) {
+    showToast(err.message, 4200);
+  }
 }
 
 async function submitStudent() {
@@ -575,16 +642,36 @@ async function submitStudent() {
   const name = document.getElementById("studentNameInput").value.trim();
   const note = document.getElementById("studentNoteInput").value.trim();
   const board_color = document.getElementById("studentBoardColorSelect").value;
-  if (!name) return showToast("请输入学员姓名");
+  const is_staff = document.getElementById("studentIsStaffChk").checked;
+  const refInput = document.getElementById("studentRefFilesInput");
+  const refFiles = refInput && refInput.files ? Array.from(refInput.files) : [];
+  if (!name) return showToast("请输入角色/学员姓名");
 
   try {
+    let targetSid = sid ? Number(sid) : null;
     if (sid) {
-      await api(`/api/students/${sid}`, "PUT", { name, class_id, note, board_color });
+      await api(`/api/students/${sid}`, "PUT", { name, class_id, note, board_color, is_staff });
     } else {
-      await api(`/api/sessions/${state.sessionId}/students`, "POST", { name, class_id, note, board_color });
+      const created = await api(`/api/sessions/${state.sessionId}/students`, "POST", {
+        name,
+        class_id,
+        note,
+        board_color,
+        is_staff,
+      });
+      targetSid = created.id;
+    }
+
+    let uploadNote = "";
+    if (targetSid && refFiles.length > 0) {
+      const { okCnt, faceCnt } = await uploadReferenceFilesToStudent(targetSid, refFiles);
+      uploadNote = `（已提取 ${okCnt} 张参考图特征，含 ${faceCnt} 张人脸）`;
     }
     closeModal("studentModal");
     await loadSession(state.sessionId, true);
+    if (uploadNote) {
+      showToast(`✅ 角色 [${name}] 已保存${uploadNote}！`, 4200);
+    }
   } catch (err) {
     showToast(err.message);
   }
@@ -642,16 +729,17 @@ function renderGallery() {
   const stuMap = getStudentMap();
 
   // 更新当前标题与一键确认待核对按钮
-  let title = `全部照片 (${list.length})`;
+  const isEn = window.currentLang === "en";
+  let title = isEn ? `All Photos (${list.length})` : `全部照片 (${list.length})`;
   let hasReviewInView = list.some((p) => p.tags.some((t) => t.needs_review));
-  if (state.filter === "review") title = `⚠️ 待人工快速核对的背影/侧脸推测 (${list.length})`;
-  else if (state.filter === "unassigned") title = `❓ 未归类照片 (${list.length})`;
+  if (state.filter === "review") title = isEn ? `⚠️ Needs Review (${list.length})` : `⚠️ 待人工快速核对的背影/侧脸推测 (${list.length})`;
+  else if (state.filter === "unassigned") title = isEn ? `❓ Unassigned (${list.length})` : `❓ 未归类照片 (${list.length})`;
   else if (state.filter.startsWith("student:")) {
     const s = stuMap.get(Number(state.filter.split(":")[1]));
-    title = s ? `👤 ${s.name} 的专属相册 (${list.length}张)` : "学员相册";
+    title = s ? (isEn ? `👤 ${s.name} (${list.length})` : `👤 ${s.name} 的专属相册 (${list.length}张)`) : "Album";
   } else if (state.filter.startsWith("class:")) {
     const c = state.classes.find((x) => x.id === Number(state.filter.split(":")[1]));
-    title = c ? `🏄 ${c.name} (${list.length}张)` : "课堂相册";
+    title = c ? `🏄 ${c.name} (${list.length})` : "Class";
   }
   document.getElementById("currentViewTitle").textContent = title;
   document.getElementById("btnConfirmViewReview").style.display = hasReviewInView ? "inline-flex" : "none";
@@ -695,14 +783,14 @@ function renderGallery() {
       return `
         <div class="burst-section">
           <div class="burst-header">
-            <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer;" title="勾选整组后可直接拖动到左侧学员归类">
+            <label style="display:inline-flex; align-items:center; gap:7px; cursor:pointer;">
               <input type="checkbox" ${allSelected ? "checked" : ""} onchange='toggleSelectBurst(${pidsJson})' />
-              <strong style="color:#e2e8f0;">🌊 连拍 #${g.burst_id}</strong>
-              <span>${escapeHtml(first.time_short)} (${g.items.length}张)</span>
+              <strong style="color:#e2e8f0;">${escapeHtml(window.t("dyn_burst_title", { id: g.burst_id }))}</strong>
+              <span>${escapeHtml(first.time_short)} (${escapeHtml(window.t("dyn_photos_unit", { n: g.items.length }))})</span>
             </label>
             <div style="display:flex; gap:6px; align-items:center;">
               ${mergePrevBtn}
-              <button class="btn btn-sm burst-hover-btn" title="将这一整组连拍照片统一修改归属学员" onclick='openQuickPicker(event, ${pidsJson})'>整组改归属 ▾</button>
+              <button class="btn btn-sm burst-hover-btn" onclick='openQuickPicker(event, ${pidsJson})'>${escapeHtml(window.t("dyn_whole_burst_assign"))}</button>
             </div>
           </div>
           <div class="photo-grid">
@@ -718,7 +806,7 @@ function renderPhotoCardHtml(p, stuMap) {
   const isSel = state.selectedPhotoIds.has(p.id);
   let tagsHtml = "";
   if (!p.tags.length) {
-    tagsHtml = `<span class="tag-empty">未归类 ▾</span>`;
+    tagsHtml = `<span class="tag-empty">${window.currentLang === "en" ? "Unassigned ▾" : "未归类 ▾"}</span>`;
   } else {
     tagsHtml = p.tags
       .map((t) => {
@@ -1253,6 +1341,9 @@ async function submitExport() {
   const format_mode = document.getElementById("exportFormatMode").value;
   const resize_max_px = parseInt(document.getElementById("exportResizePx").value, 10) || 0;
   const include_unconfirmed = document.getElementById("chkExportIncludeReview").checked;
+  const include_staff_folders = document.getElementById("chkExportStaffFolders")
+    ? document.getElementById("chkExportStaffFolders").checked
+    : false;
   const create_zip = document.getElementById("chkExportZip").checked;
   const include_unassigned = document.getElementById("chkExportUnassigned").checked;
 
@@ -1262,24 +1353,37 @@ async function submitExport() {
       format_mode,
       resize_max_px,
       include_unconfirmed,
+      include_staff_folders,
       create_zip,
       include_unassigned,
+      lang: window.currentLang || "zh",
     });
-    const res = await waitJob(job_id, "📦 正在按教练课堂与学员整理打包原片...");
+    const res = await waitJob(
+      job_id,
+      window.currentLang === "en"
+        ? "📦 Packaging photos & generating WhatsApp / Drive links..."
+        : "📦 正在按教练课堂与学员整理打包原片..."
+    );
     const box = document.getElementById("exportResultBox");
     const safePath = escapeHtml(res.export_root.replace(/\\/g, "\\\\"));
     box.style.display = "block";
     box.innerHTML = `
       <div style="font-weight:700; color:#34d399; font-size:13px; margin-bottom:4px;">
-        ✅ 导出完成！共整理 ${res.students_exported} 位学员，输出 ${res.files_copied} 个文件
+        ${escapeHtml(window.t("dyn_export_done_title", { students: res.students_exported, files: res.files_copied }))}
       </div>
-      <div>📁 输出位置：<code>${escapeHtml(res.export_root)}</code></div>
-      <div>📋 已自动生成：《分发清单与核对表.csv》与《百度网盘分享与微信群发模板.txt》</div>
+      <div>${escapeHtml(window.t("dyn_export_dir_lbl"))}<code>${escapeHtml(res.export_root)}</code></div>
+      <div>${escapeHtml(window.t("dyn_export_tpl_zh"))}</div>
       <div style="margin-top:8px;">
-        <button class="btn btn-sm btn-primary" onclick="openNativeExplorer('${safePath}')">📂 立即打开导出文件夹</button>
+        <button class="btn btn-sm btn-primary" onclick="openNativeExplorer('${safePath}')">${escapeHtml(window.t("dyn_export_open_btn"))}</button>
       </div>
     `;
+    await refreshAuthStatus(false);
   } catch (err) {
+    if (err && err.status === 402) {
+      closeModal("exportModal");
+      openAuthModal(err.message);
+      return;
+    }
     showToast("导出失败: " + err.message, 4200);
   }
 }
@@ -2025,8 +2129,9 @@ function renderBenchmarkRunDetails(run) {
 function renderSceneSelectors() {
   const scenes = (state.systemInfo && state.systemInfo.scenes) || [];
   if (!scenes.length) return;
+  const isEn = window.currentLang === "en";
   const optsHtml = scenes
-    .map((sc) => `<option value="${escapeHtml(sc.id)}">${escapeHtml(sc.name)}</option>`)
+    .map((sc) => `<option value="${escapeHtml(sc.id)}">${escapeHtml(isEn && sc.name_en ? sc.name_en : sc.name)}</option>`)
     .join("");
 
   const scanSel = document.getElementById("scanSceneSelect");
@@ -2177,24 +2282,337 @@ async function copyShortfallReport() {
   const paying = state.students.filter((s) => !s.is_staff).sort((a, b) => a.photo_count - b.photo_count);
   const low = paying.filter((s) => s.photo_count < minTarget);
   const ok = paying.filter((s) => s.photo_count >= minTarget);
+  const isEn = window.currentLang === "en";
 
-  const lines = [
-    `📸 【${state.session ? state.session.name : "当前场次"}】中场出片均衡统计（达标线 ${minTarget} 张/人）`,
-  ];
-  if (low.length > 0) {
-    lines.push(`⚠️ 需重点补拍 (${low.length}人)：` + low.map((s) => `${s.name}(仅${s.photo_count}张,差${s.shortfall}张)`).join("、"));
-  } else {
-    lines.push(`🎉 全员均已达标（满 ${minTarget} 张）！`);
-  }
-  if (ok.length > 0) {
-    lines.push(`✅ 已达标 (${ok.length}人)：` + ok.map((s) => `${s.name}(${s.photo_count}张)`).join("、"));
-  }
+  const lines = isEn
+    ? [
+        `📸 [${state.session ? state.session.name : "Surf Session"}] Mid-Session Photo Quota Check (Target: ${minTarget}/surfer)`,
+        low.length > 0
+          ? `⚠️ Priority Reshoot (${low.length}): ` + low.map((s) => `${s.name} (${s.photo_count} shots, need +${s.shortfall})`).join(", ")
+          : `🎉 All surfers met the ${minTarget}-photo target!`,
+        ...(ok.length > 0 ? [`✅ Target Met (${ok.length}): ` + ok.map((s) => `${s.name} (${s.photo_count})`).join(", ")] : []),
+      ]
+    : [
+        `📸 【${state.session ? state.session.name : "当前场次"}】中场出片均衡统计（达标线 ${minTarget} 张/人）`,
+        low.length > 0
+          ? `⚠️ 需重点补拍 (${low.length}人)：` + low.map((s) => `${s.name}(仅${s.photo_count}张,差${s.shortfall}张)`).join("、")
+          : `🎉 全员均已达标（满 ${minTarget} 张）！`,
+        ...(ok.length > 0 ? [`✅ 已达标 (${ok.length}人)：` + ok.map((s) => `${s.name}(${s.photo_count}张)`).join("、")] : []),
+      ];
 
   const txt = lines.join("\n");
   try {
     await navigator.clipboard.writeText(txt);
-    showToast("📋 补拍提醒清单已复制到剪贴板，可直接粘贴发给摄影师/教练微信群！");
+    showToast(
+      isEn
+        ? "📋 Reshoot checklist copied! Paste directly into WhatsApp / group chat."
+        : "📋 补拍提醒清单已复制到剪贴板，可直接粘贴发给摄影师/教练微信群！"
+    );
   } catch (_) {
-    prompt("请复制以下补拍提醒清单：", txt);
+    prompt("Copy checklist:", txt);
   }
+}
+
+// ==================== 新增 7：海内外双通道登录（微信公众号 + Email 验证码）& 兑换码激活 ====================
+
+let _activeAuthLoginTab = null; // 'wechat' | 'email'
+let _emailCountdownTimer = null;
+
+function toggleAppLanguage() {
+  window.currentLang = window.currentLang === "en" ? "zh" : "en";
+  localStorage.setItem("surfsnap_lang", window.currentLang);
+  // 切换语言时自动把未登录弹窗默认切到对应市场主流登录 Tab（中文默认微信，英文默认 Email）
+  _activeAuthLoginTab = window.currentLang === "en" ? "email" : "wechat";
+  if (window.applyStaticI18n) window.applyStaticI18n();
+  renderAuthTopbarBadge();
+  if (state.systemInfo) {
+    renderSessionDropdown(state.systemInfo.sessions || []);
+    renderSceneSelectors();
+    renderDriveChips();
+    renderBaiduChips();
+  }
+  if (state.sessionId) {
+    renderSidebar();
+    renderGallery();
+    updateBatchBar();
+  }
+  if (document.getElementById("authModal").classList.contains("open")) {
+    renderAuthModalContent();
+  }
+}
+
+function switchAuthLoginTab(tab) {
+  _activeAuthLoginTab = tab === "email" ? "email" : "wechat";
+  const isEmail = _activeAuthLoginTab === "email";
+  const btnW = document.getElementById("tabBtnWechat");
+  const btnE = document.getElementById("tabBtnEmail");
+  const panelW = document.getElementById("authTabWechatPanel");
+  const panelE = document.getElementById("authTabEmailPanel");
+  if (!btnW || !btnE) return;
+
+  btnW.classList.toggle("btn-primary", !isEmail);
+  btnE.classList.toggle("btn-primary", isEmail);
+  panelW.style.display = isEmail ? "none" : "flex";
+  panelE.style.display = isEmail ? "flex" : "none";
+}
+
+function renderAuthTopbarBadge() {
+  const btn = document.getElementById("btnAuthAccount");
+  if (!btn) return;
+  const a = state.auth;
+  if (!a) {
+    btn.textContent = window.currentLang === "en" ? "👤 Sign In" : "👤 登录 / 激活";
+    return;
+  }
+  if (a.is_vip) {
+    btn.style.borderColor = "#10b981";
+    btn.style.color = "#6ee7b7";
+    btn.innerHTML = escapeHtml(window.t("dyn_login_btn_vip", { days: a.vip_days_left }));
+    btn.title = `${a.nickname} · ${a.vip_expire_str} · AI: ${a.ai_credits}`;
+  } else if (a.is_logged_in) {
+    btn.style.borderColor = "#f59e0b";
+    btn.style.color = "#fcd34d";
+    btn.innerHTML = escapeHtml(window.t("dyn_login_btn_logged", { left: a.trial_exports_left }));
+  } else {
+    btn.style.borderColor = "#f59e0b";
+    btn.style.color = "#fcd34d";
+    btn.innerHTML = escapeHtml(window.t("dyn_login_btn_guest", { left: a.trial_exports_left }));
+  }
+}
+
+async function refreshAuthStatus(forceOnline = false) {
+  try {
+    const a = await api(`/api/auth/status?force_online=${forceOnline ? "true" : "false"}`);
+    state.auth = a;
+    renderAuthTopbarBadge();
+    if (document.getElementById("authModal").classList.contains("open")) {
+      renderAuthModalContent();
+    }
+    if (forceOnline) {
+      showToast(a.online_notice || (window.currentLang === "en" ? "✅ License synced" : "✅ 会员授权状态已同步刷新"));
+    }
+  } catch (err) {
+    if (forceOnline) showToast(err.message);
+  }
+}
+
+async function openAuthModal(interceptReason = "") {
+  const banner = document.getElementById("authInterceptBanner");
+  if (interceptReason) {
+    banner.style.display = "block";
+    banner.innerHTML = `<strong>${escapeHtml(window.t("dyn_intercept_prefix"))}</strong>${escapeHtml(interceptReason)}`;
+  } else {
+    banner.style.display = "none";
+  }
+  if (!_activeAuthLoginTab) {
+    _activeAuthLoginTab = window.currentLang === "en" ? "email" : "wechat";
+  }
+  await refreshAuthStatus(false);
+  renderAuthModalContent();
+  openModal("authModal");
+}
+
+function renderAuthModalContent() {
+  const a = state.auth;
+  if (!a) return;
+  const isEn = window.currentLang === "en";
+
+  document.getElementById("authMachineIdText").textContent = a.machine_id || "--";
+  const badgeBox = document.getElementById("authBackendBadge");
+  if (a.backend_mode === "supabase") {
+    badgeBox.innerHTML = `<span class="badge" style="background:rgba(16,185,129,0.2); color:#6ee7b7;">${escapeHtml(window.t("dyn_cloud_connected"))}</span>`;
+  } else {
+    badgeBox.innerHTML = `<span class="badge" style="background:rgba(139,92,246,0.22); color:#ddd6fe;">${escapeHtml(window.t("dyn_sandbox_mode"))} (<a href="/admin" target="_blank" style="color:#38bdf8;">/admin</a>)</span>`;
+  }
+
+  const loginSec = document.getElementById("authLoginSection");
+  const profSec = document.getElementById("authProfileSection");
+
+  if (!a.is_logged_in) {
+    loginSec.style.display = "flex";
+    profSec.style.display = "none";
+    switchAuthLoginTab(_activeAuthLoginTab || (isEn ? "email" : "wechat"));
+
+    document.getElementById("authMpNameText").textContent = a.wechat_mp_name || "冲浪分片助手公众号";
+    document.getElementById("authMpKeywordText").textContent = a.wechat_reply_keyword || "登录";
+    document.getElementById("btnSimulateMpCode").style.display =
+      a.backend_mode === "local_sandbox" ? "inline-flex" : "none";
+
+    const qrBox = document.getElementById("authQrBox");
+    if (a.wechat_qr_image_url) {
+      qrBox.innerHTML = `<img src="${escapeHtml(a.wechat_qr_image_url)}" style="width:120px;height:120px;border-radius:6px;object-fit:cover;" alt="QR" />`;
+    } else {
+      qrBox.innerHTML = `
+        <div style="font-size:28px; margin-bottom:4px;">💬</div>
+        <div style="font-size:11px; color:var(--text-muted); line-height:1.4;">
+          ${a.backend_mode === "local_sandbox" ? "沙盒模式可点右侧<br/><strong style='color:#ddd6fe;'>模拟公众号取码</strong>" : "Configure QR in /admin"}
+        </div>
+      `;
+    }
+  } else {
+    loginSec.style.display = "none";
+    profSec.style.display = "flex";
+    document.getElementById("authUserNickname").textContent = a.nickname || "Surfer";
+    const vipBadge = document.getElementById("authVipBadge");
+    if (a.is_vip) {
+      vipBadge.style.background = "rgba(16,185,129,0.22)";
+      vipBadge.style.color = "#34d399";
+      vipBadge.textContent = window.t("dyn_vip_active", { days: a.vip_days_left });
+    } else {
+      vipBadge.style.background = "rgba(245,158,11,0.2)";
+      vipBadge.style.color = "#fcd34d";
+      vipBadge.textContent = window.t("dyn_vip_free");
+    }
+    document.getElementById("authVipExpireText").textContent =
+      a.vip_expire_str && a.vip_expire_str !== "未开通" ? a.vip_expire_str : window.t("dyn_not_activated");
+    document.getElementById("authAiCreditsText").textContent = String(a.ai_credits || 0);
+    document.getElementById("authTrialLeftText").textContent = String(a.trial_exports_left ?? 0);
+    const tipDefault = isEn
+      ? "Enter a 16-char license key (CDKey) to unlock unlimited original exports & Google Drive / Dropbox batch packaging."
+      : a.purchase_tip || "输入 16 位会员兑换码即可解锁无限原片导出与网盘一键打包";
+    document.getElementById("authPurchaseTipText").innerHTML =
+      `💡 ${escapeHtml(tipDefault)}` +
+      (a.backend_mode === "local_sandbox"
+        ? ` · <a href="/admin" target="_blank" style="color:#38bdf8;">/admin ➔</a>`
+        : "");
+
+    const devs = a.bound_devices || [];
+    document.getElementById("authDeviceCountText").textContent = `${devs.length} / ${a.max_devices || 2}`;
+    document.getElementById("authDevicesList").innerHTML = devs
+      .map(
+        (d) => `
+          <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; padding:6px 9px; border-radius:6px; background:rgba(15,23,42,0.55); border:1px solid var(--border);">
+            <div>
+              <strong>${escapeHtml(d.device_name || d.machine_id)}</strong>
+              ${d.is_current ? `<span class="badge" style="background:rgba(14,165,233,0.2); color:#38bdf8; margin-left:6px;">${escapeHtml(window.t("dyn_this_pc"))}</span>` : ""}
+              <div style="font-size:11px; color:var(--text-muted);">ID: <code>${escapeHtml(d.machine_id)}</code> · ${escapeHtml(d.last_active_str || "")}</div>
+            </div>
+            <button class="btn btn-sm" onclick="unbindDevice('${escapeHtml(d.machine_id)}', ${Boolean(d.is_current)})">
+              ${escapeHtml(d.is_current ? window.t("dyn_unbind_exit") : window.t("dyn_unbind_dev"))}
+            </button>
+          </div>
+        `
+      )
+      .join("");
+  }
+}
+
+async function requestEmailLoginCode() {
+  const email = document.getElementById("authEmailInput").value.trim();
+  if (!email || !email.includes("@")) {
+    return showToast(window.currentLang === "en" ? "Please enter a valid email address" : "请输入有效的邮箱地址");
+  }
+  const btn = document.getElementById("btnSendEmailCode");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/auth/email/send-code", "POST", { email });
+    if (res.sandbox_code) {
+      document.getElementById("authEmailCodeInput").value = res.sandbox_code;
+    }
+    showToast(res.message || "Code sent!", 5200);
+    let left = 60;
+    clearInterval(_emailCountdownTimer);
+    _emailCountdownTimer = setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        clearInterval(_emailCountdownTimer);
+        btn.disabled = false;
+        btn.textContent = window.t("btn_send_email_code");
+      } else {
+        btn.textContent = `${left}s`;
+      }
+    }, 1000);
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message, 4800);
+  }
+}
+
+async function submitEmailCodeLogin() {
+  const email = document.getElementById("authEmailInput").value.trim();
+  const code = document.getElementById("authEmailCodeInput").value.trim();
+  if (!email) return showToast(window.currentLang === "en" ? "Please enter your email" : "请先填写邮箱地址");
+  if (!code) return showToast(window.currentLang === "en" ? "Please enter the verification code" : "请填写邮件验证码");
+  try {
+    const status = await api("/api/auth/email/login", "POST", { email, code });
+    state.auth = status;
+    document.getElementById("authEmailCodeInput").value = "";
+    renderAuthTopbarBadge();
+    renderAuthModalContent();
+    showToast(
+      window.currentLang === "en"
+        ? `🎉 Signed in as ${status.nickname}! This PC is now bound.`
+        : `🎉 邮箱验证登录成功，欢迎 ${status.nickname}！已自动绑定当前电脑`,
+      4500
+    );
+  } catch (err) {
+    showToast(err.message, 4800);
+  }
+}
+
+async function simulateWeChatMpCode() {
+  try {
+    const res = await api("/api/auth/simulate-mp-code", "POST", {
+      wechat_user_tag: "surf_photographer_01",
+    });
+    document.getElementById("authLoginCodeInput").value = res.code;
+    showToast(res.mock_reply, 4500);
+  } catch (err) {
+    showToast(err.message, 4000);
+  }
+}
+
+async function submitWeChatCodeLogin() {
+  const code = document.getElementById("authLoginCodeInput").value.trim();
+  if (!code) return showToast("请输入 6 位公众号动态登录验证码");
+  try {
+    const status = await api("/api/auth/login", "POST", { code });
+    state.auth = status;
+    document.getElementById("authLoginCodeInput").value = "";
+    renderAuthTopbarBadge();
+    renderAuthModalContent();
+    showToast(`🎉 登录成功，欢迎 ${status.nickname}！已自动绑定当前电脑`);
+  } catch (err) {
+    showToast(err.message, 4500);
+  }
+}
+
+async function submitRedeemCdkey() {
+  const cdkey = document.getElementById("authCdkeyInput").value.trim();
+  if (!cdkey) return showToast("请输入兑换码（如 SURF-XXXX-XXXX-XXXX）");
+  try {
+    const res = await api("/api/auth/redeem", "POST", { cdkey });
+    state.auth = res;
+    document.getElementById("authCdkeyInput").value = "";
+    document.getElementById("authInterceptBanner").style.display = "none";
+    renderAuthTopbarBadge();
+    renderAuthModalContent();
+    showToast(res.redeem_summary || "🎉 兑换码激活成功！", 5000);
+  } catch (err) {
+    showToast(err.message, 4500);
+  }
+}
+
+async function unbindDevice(machineId, isCurrent) {
+  const msg = isCurrent
+    ? "确定解绑当前这台电脑并退出登录吗？（解绑后可在新电脑上登录）"
+    : "确定将该旧设备从您的账号解绑吗？";
+  if (!confirm(msg)) return;
+  try {
+    const status = await api("/api/auth/unbind-device", "POST", { machine_id: machineId });
+    state.auth = status;
+    renderAuthTopbarBadge();
+    renderAuthModalContent();
+    showToast("设备已解绑");
+  } catch (err) {
+    showToast(err.message, 4200);
+  }
+}
+
+async function submitLogout() {
+  const status = await api("/api/auth/logout", "POST");
+  state.auth = status;
+  renderAuthTopbarBadge();
+  renderAuthModalContent();
+  showToast("已退出当前账号");
 }

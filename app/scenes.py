@@ -11,7 +11,9 @@ SCENE_PROFILES: dict[str, dict[str, Any]] = {
     "surf": {
         "id": "surf",
         "name": "🏄 冲浪 / 桨板水上",
+        "name_en": "🏄 Surfing / SUP",
         "short_title": "冲浪课程",
+        "short_title_en": "Surf_Session",
         "group_term": "教练课堂",
         "person_term": "学员",
         "equip_term": "冲浪板",
@@ -31,7 +33,9 @@ SCENE_PROFILES: dict[str, dict[str, Any]] = {
     "ski": {
         "id": "ski",
         "name": "🎿 滑雪 / 陆冲滑板 (Beta)",
+        "name_en": "🎿 Ski / Skate (Beta)",
         "short_title": "滑雪滑板课",
+        "short_title_en": "Ski_Skate",
         "group_term": "教练班级",
         "person_term": "学员",
         "equip_term": "雪板/滑板",
@@ -50,7 +54,9 @@ SCENE_PROFILES: dict[str, dict[str, Any]] = {
     "dance": {
         "id": "dance",
         "name": "💃 舞蹈 / 室内才艺 (Beta)",
+        "name_en": "💃 Dance / Studio (Beta)",
         "short_title": "舞蹈才艺课",
+        "short_title_en": "Dance_Class",
         "group_term": "授课班级",
         "person_term": "学员",
         "equip_term": "道具配饰",
@@ -70,7 +76,9 @@ SCENE_PROFILES: dict[str, dict[str, Any]] = {
     "sports": {
         "id": "sports",
         "name": "🏀 球类 / 田径赛事 (Beta)",
+        "name_en": "🏀 Ball / Track Sports (Beta)",
         "short_title": "运动青训与赛事",
+        "short_title_en": "Sports_Match",
         "group_term": "队伍/班级",
         "person_term": "队员",
         "equip_term": "球拍/器械",
@@ -90,7 +98,9 @@ SCENE_PROFILES: dict[str, dict[str, Any]] = {
     "camp": {
         "id": "camp",
         "name": "🏕️ 夏令营 / 团体旅拍 (Beta)",
+        "name_en": "🏕️ Camp / Group Tour (Beta)",
         "short_title": "研学营与旅拍",
+        "short_title_en": "Camp_Tour",
         "group_term": "小队/家庭",
         "person_term": "营员/成员",
         "equip_term": "背包/帽饰",

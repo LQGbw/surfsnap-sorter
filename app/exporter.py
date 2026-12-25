@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import re
 import shutil
@@ -16,7 +17,7 @@ from PIL import Image, ImageOps
 
 from app.database import get_conn
 from app.paths import DEFAULT_EXPORT_DIR, THUMBS_DIR, ensure_runtime_dirs
-from app.scenes import get_scene_profile
+from app.scenes import get_scene_profile, infer_is_staff_by_name
 from app.sd_scanner import _apply_tiff_orientation, _extract_tiff_preview_and_exif
 
 
@@ -26,32 +27,41 @@ def sanitize_filename(name: str) -> str:
 
 
 def detect_baidu_netdisk_dirs() -> list[dict[str, str]]:
-    """自动探测本机百度网盘同步空间 / 下载目录，方便一键导出直传网盘。"""
+    """
+    自动探测海内外主流网盘本地同步目录（百度网盘 / Google Drive / Dropbox / OneDrive / iCloud Drive），
+    实现国内一键同步百度网盘、海外一键同步 Google Drive / Dropbox 并生成 WhatsApp 交付链接模板。
+    """
     found: list[dict[str, str]] = []
     seen: set[str] = set()
 
-    def add_candidate(p: str | Path, label: str) -> None:
+    def add_candidate(p: str | Path, label_zh: str, label_en: str, region: str = "common") -> None:
         try:
             path_obj = Path(p)
             if path_obj.exists() and path_obj.is_dir():
                 norm = str(path_obj.resolve())
                 if norm.lower() not in seen:
                     seen.add(norm.lower())
-                    found.append({"path": norm, "label": label})
+                    found.append(
+                        {
+                            "path": norm,
+                            "label": label_zh,
+                            "label_en": label_en,
+                            "region": region,  # 'cn' | 'global' | 'common'
+                        }
+                    )
         except Exception:
             pass
 
     user_home = Path(os.path.expanduser("~"))
-    # 1. 百度网盘默认同步空间 (上传同步最常用)
-    for sync_name in ("BaiduNetdiskWorkspace", "百度网盘同步空间", "BaiduNetdiskDownload"):
-        add_candidate(user_home / sync_name, f"百度网盘目录 ({sync_name})")
 
-    # 2. 扫描常见盘符下的百度网盘目录
+    # 1. 国内常用：百度网盘同步空间与下载目录
+    for sync_name in ("BaiduNetdiskWorkspace", "百度网盘同步空间", "BaiduNetdiskDownload"):
+        add_candidate(user_home / sync_name, f"百度网盘 ({sync_name})", f"Baidu Netdisk ({sync_name})", "cn")
+
     for letter in ("C", "D", "E", "F", "G"):
         for folder in ("BaiduNetdiskWorkspace", "百度网盘同步空间", "BaiduNetdiskDownload"):
-            add_candidate(f"{letter}:\\{folder}", f"{letter}盘 - {folder}")
+            add_candidate(f"{letter}:\\{folder}", f"百度网盘 ({letter}:\\{folder})", f"Baidu Netdisk ({letter}:)", "cn")
 
-    # 3. Windows 注册表探测百度网盘安装与配置路径
     if os.name == "nt":
         try:
             import winreg
@@ -66,7 +76,7 @@ def detect_baidu_netdisk_dirs() -> list[dict[str, str]]:
                             try:
                                 val, _ = winreg.QueryValueEx(k, val_name)
                                 if val:
-                                    add_candidate(str(val), f"百度网盘 ({val_name})")
+                                    add_candidate(str(val), f"百度网盘 ({val_name})", f"Baidu Netdisk ({val_name})", "cn")
                             except OSError:
                                 pass
                 except OSError:
@@ -74,9 +84,42 @@ def detect_baidu_netdisk_dirs() -> list[dict[str, str]]:
         except Exception:
             pass
 
-    # 默认补充程序自带 exports 目录兜底
+    # 2. 海外主流 1：Google Drive for Desktop (My Drive / 云端硬盘虚拟盘或用户目录)
+    for gd_folder in ("Google Drive", "My Drive", "GoogleDrive"):
+        add_candidate(user_home / gd_folder, f"Google Drive ({gd_folder})", f"Google Drive ({gd_folder})", "global")
+    for letter in ("G", "H", "I", "J", "K", "D", "E"):
+        for sub_gd in ("My Drive", "我的云端硬盘", "Shared drives"):
+            add_candidate(f"{letter}:\\{sub_gd}", f"Google Drive ({letter}:\\{sub_gd})", f"Google Drive ({letter}:\\{sub_gd})", "global")
+
+    # 3. 海外主流 2：Dropbox（优先读取官方 info.json 精确同步路径）
+    for dbx_cfg in (
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Dropbox" / "info.json",
+        Path(os.environ.get("APPDATA", "")) / "Dropbox" / "info.json",
+    ):
+        if dbx_cfg.exists():
+            try:
+                info_j = json.loads(dbx_cfg.read_text(encoding="utf-8"))
+                for acc_type in ("personal", "business"):
+                    dbx_p = (info_j.get(acc_type) or {}).get("path")
+                    if dbx_p:
+                        add_candidate(dbx_p, "Dropbox 同步空间", "Dropbox Sync Folder", "global")
+            except Exception:
+                pass
+    add_candidate(user_home / "Dropbox", "Dropbox 同步空间", "Dropbox Sync Folder", "global")
+    for letter in ("C", "D", "E"):
+        add_candidate(f"{letter}:\\Dropbox", f"Dropbox ({letter}:)", f"Dropbox ({letter}:)", "global")
+
+    # 4. 海外/通用主流 3：OneDrive & iCloud Drive
+    for env_od in ("OneDriveConsumer", "OneDrive", "OneDriveCommercial"):
+        od_val = os.environ.get(env_od)
+        if od_val:
+            add_candidate(od_val, "OneDrive 云盘目录", "OneDrive Sync Folder", "global")
+    add_candidate(user_home / "OneDrive", "OneDrive 云盘目录", "OneDrive Sync Folder", "global")
+    add_candidate(user_home / "iCloudDrive", "iCloud Drive 目录", "iCloud Drive Folder", "global")
+
+    # 5. 默认程序自带 exports 目录兜底
     ensure_runtime_dirs()
-    add_candidate(DEFAULT_EXPORT_DIR, "本工具默认导出目录 (exports)")
+    add_candidate(DEFAULT_EXPORT_DIR, "本工具默认导出目录 (exports)", "Default Local Exports (exports)", "common")
     return found
 
 
@@ -201,7 +244,9 @@ def export_session_packages(
     create_zip: bool = False,
     include_unassigned: bool = False,
     include_unconfirmed: bool = True,
+    include_staff_folders: bool = False,
     resize_max_px: int = 0,
+    lang: str = "zh",
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """
@@ -239,25 +284,33 @@ def export_session_packages(
             (session_id,),
         ).fetchall()
 
+    is_en = str(lang or "zh").lower().startswith("en")
     scene_prof = get_scene_profile(sess["scene_type"] if "scene_type" in sess.keys() else "surf")
-    scene_title = scene_prof["short_title"]
+    scene_title = scene_prof.get("short_title_en", "Surf_Session") if is_en else scene_prof["short_title"]
     date_prefix = sanitize_filename(sess["session_date"] or datetime.now().strftime("%Y-%m-%d"))
-    batch_folder_name = f"{date_prefix}_{scene_title}照片分发"
+    batch_folder_name = f"{date_prefix}_{scene_title}_Delivery" if is_en else f"{date_prefix}_{scene_title}照片分发"
     export_root = base_dir / batch_folder_name
     if export_root.exists():
         ts_suffix = datetime.now().strftime("%H%M%S")
         export_root = base_dir / f"{batch_folder_name}_{ts_suffix}"
     os.makedirs(export_root, exist_ok=True)
 
-    # 组建每位学员关联的照片列表
-    student_photos: dict[int, list[dict[str, Any]]] = {int(s["id"]): [] for s in students}
+    # 组建每位学员关联的照片列表（默认跳过“教练/工作人员”独立导出包，教练与学员的同框照仍 100% 保留在学员包内！）
+    export_students = [
+        s
+        for s in students
+        if include_staff_folders or not (bool(s.get("is_staff")) or bool(infer_is_staff_by_name(s["name"])))
+    ]
+    all_student_ids = {int(s["id"]) for s in students}
+    student_photos: dict[int, list[dict[str, Any]]] = {int(s["id"]): [] for s in export_students}
     tagged_photo_ids: set[int] = set()
     for tr in tag_rows:
         sid = int(tr["student_id"])
         pid = int(tr["photo_id"])
+        if sid in all_student_ids and pid in photos:
+            tagged_photo_ids.add(pid)
         if sid in student_photos and pid in photos:
             student_photos[sid].append(photos[pid])
-            tagged_photo_ids.add(pid)
 
     # 统计总拷贝任务数用于精确进度条
     total_ops = sum(len(plist) for plist in student_photos.values())
@@ -269,7 +322,7 @@ def export_session_packages(
     files_copied = 0
     zips_created = 0
 
-    for st in students:
+    for st in export_students:
         sid = int(st["id"])
         plist = student_photos.get(sid, [])
         if not plist:
@@ -283,9 +336,9 @@ def export_session_packages(
             coach_display = cls_info.get("coach_name") or cls_info["name"]
             class_display = cls_info["name"]
         else:
-            cls_folder_title = "未分配课堂"
+            cls_folder_title = "Unassigned_Group" if is_en else "未分配课堂"
             coach_display = "-"
-            class_display = "未分配课堂"
+            class_display = "Unassigned" if is_en else "未分配课堂"
 
         st_folder_title = sanitize_filename(st["name"])
         student_dir = export_root / cls_folder_title / st_folder_title
@@ -326,12 +379,18 @@ def export_session_packages(
         )
 
     if include_unassigned and unassigned_list:
-        un_dir = export_root / "00_未归类照片与空浪"
+        un_dir = export_root / ("00_Unassigned_Photos" if is_en else "00_未归类照片与空浪")
         os.makedirs(un_dir, exist_ok=True)
         for p in unassigned_list:
             done_ops += 1
             if progress_cb and (done_ops % 5 == 0 or done_ops == total_ops):
-                progress_cb(done_ops, max(1, total_ops), f"正在导出未归类照片 ({done_ops}/{total_ops})...")
+                progress_cb(
+                    done_ops,
+                    max(1, total_ops),
+                    f"Exporting unassigned ({done_ops}/{total_ops})..."
+                    if is_en
+                    else f"正在导出未归类照片 ({done_ops}/{total_ops})...",
+                )
             written = _export_single_photo_to_folder(
                 photo=p,
                 dest_dir=un_dir,
@@ -340,35 +399,78 @@ def export_session_packages(
             )
             files_copied += len(written)
 
-    # 1. 生成 Excel 兼容 (UTF-8-SIG BOM) 的《分发清单与核对表.csv》
-    csv_path = export_root / "分发清单与核对表.csv"
-    with open(csv_path, "w", encoding="utf-8-sig", newline="") as cf:
-        fieldnames = ["课堂", "教练", "学员姓名", "备注", "照片张数", "导出文件夹", "独立压缩包"]
-        writer = csv.DictWriter(cf, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in manifest_rows:
-            writer.writerow(r)
+    if is_en:
+        # 1. Overseas English CSV Manifest
+        csv_path = export_root / "Delivery_Manifest.csv"
+        en_rows = [
+            {
+                "Class_Group": r["课堂"],
+                "Coach": r["教练"],
+                "Surfer_Name": r["学员姓名"],
+                "Notes": r["备注"],
+                "Photo_Count": r["照片张数"],
+                "Folder_Path": r["导出文件夹"],
+                "Zip_Archive": r["独立压缩包"],
+            }
+            for r in manifest_rows
+        ]
+        with open(csv_path, "w", encoding="utf-8-sig", newline="") as cf:
+            fieldnames = ["Class_Group", "Coach", "Surfer_Name", "Notes", "Photo_Count", "Folder_Path", "Zip_Archive"]
+            writer = csv.DictWriter(cf, fieldnames=fieldnames)
+            writer.writeheader()
+            for er in en_rows:
+                writer.writerow(er)
 
-    # 2. 生成《百度网盘分享与微信群发话术清单.txt》
-    txt_path = export_root / "百度网盘分享与微信群发模板.txt"
-    lines = [
-        f"🏄 {date_prefix} 冲浪课程跟拍照片分发明细",
-        f"导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"导出目录：{export_root}",
-        "=" * 56,
-        "操作提示：若已将本目录导出至【百度网盘同步空间】，网盘客户端会自动上传；",
-        "右键对应学员文件夹 ->【分享】生成链接后，可直接复制下方模板发给学员或教练群：",
-        "",
-    ]
-    for r in manifest_rows:
-        lines.append(
-            f"【{r['课堂']}】{r['学员姓名']}（共 {r['照片张数']} 张精彩冲浪照）\n"
-            f"百度网盘链接：<在此粘贴分享链接> \n"
-            f"温馨提示：建议保存到网盘或下载原图查看高清画质~\n"
-            + ("-" * 42)
-        )
-    with open(txt_path, "w", encoding="utf-8") as tf:
-        tf.write("\n".join(lines))
+        # 2. Overseas Google Drive / Dropbox & WhatsApp / Email Delivery Template
+        txt_path = export_root / "WhatsApp_and_Drive_Delivery_Template.txt"
+        lines = [
+            f"🏄 {date_prefix} Surf Session Photo Delivery Summary (SurfSnap Sorter)",
+            f"Exported At: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Export Folder: {export_root}",
+            "=" * 60,
+            "Tip: If exported to your Google Drive / Dropbox / OneDrive sync folder, files will upload automatically.",
+            "Right-click each surfer's folder -> Copy Share Link, and send via WhatsApp / Instagram / Email:",
+            "",
+        ]
+        for r in manifest_rows:
+            lines.append(
+                f"🤙 Hi {r['学员姓名']}! ([{r['课堂']}] · {r['照片张数']} surf photos)\n"
+                f"📸 Google Drive / Download Link: <paste share link here>\n"
+                f"Tip: Download original files for full HD quality. Stoked to surf with you!\n"
+                + ("-" * 46)
+            )
+        with open(txt_path, "w", encoding="utf-8") as tf:
+            tf.write("\n".join(lines))
+    else:
+        # 1. 生成 Excel 兼容 (UTF-8-SIG BOM) 的《分发清单与核对表.csv》
+        csv_path = export_root / "分发清单与核对表.csv"
+        with open(csv_path, "w", encoding="utf-8-sig", newline="") as cf:
+            fieldnames = ["课堂", "教练", "学员姓名", "备注", "照片张数", "导出文件夹", "独立压缩包"]
+            writer = csv.DictWriter(cf, fieldnames=fieldnames)
+            writer.writeheader()
+            for r in manifest_rows:
+                writer.writerow(r)
+
+        # 2. 生成《百度网盘分享与微信群发话术清单.txt》
+        txt_path = export_root / "百度网盘分享与微信群发模板.txt"
+        lines = [
+            f"🏄 {date_prefix} 冲浪课程跟拍照片分发明细",
+            f"导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"导出目录：{export_root}",
+            "=" * 56,
+            "操作提示：若已将本目录导出至【百度网盘 / Google Drive 同步空间】，网盘客户端会自动上传；",
+            "右键对应学员文件夹 ->【分享】生成链接后，可直接复制下方模板发给学员或教练群：",
+            "",
+        ]
+        for r in manifest_rows:
+            lines.append(
+                f"【{r['课堂']}】{r['学员姓名']}（共 {r['照片张数']} 张精彩冲浪照）\n"
+                f"网盘下载链接：<在此粘贴分享链接> \n"
+                f"温馨提示：建议保存或下载原图查看高清画质~\n"
+                + ("-" * 42)
+            )
+        with open(txt_path, "w", encoding="utf-8") as tf:
+            tf.write("\n".join(lines))
 
     return {
         "export_root": str(export_root),

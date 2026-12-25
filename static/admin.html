@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🎟️ 作者发卡与商业化管理后台 - SurfSnap Admin</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <style>
+    .admin-wrap {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 26px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      max-width: 1320px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .admin-kpis {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+    .admin-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+    }
+    .admin-grid-2 {
+      display: grid;
+      grid-template-columns: 1.08fr 0.92fr;
+      gap: 16px;
+    }
+    @media (max-width: 1024px) {
+      .admin-grid-2 { grid-template-columns: 1fr; }
+      .admin-kpis { grid-template-columns: repeat(2, 1fr); }
+    }
+    .code-box {
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      color: #6ee7b7;
+      max-height: 170px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      line-height: 1.65;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">🎟️</span>
+      <span class="brand-title">SurfSnap Sorter · 作者发卡与授权管理台</span>
+      <span id="adminModePill" class="brand-sub">加载中...</span>
+    </div>
+    <div class="top-actions">
+      <a href="/benchmark" class="btn" style="text-decoration:none;">🧪 评测实验室</a>
+      <a href="/" class="btn btn-primary" style="text-decoration:none;">◀ 返回摄影师工作台</a>
+    </div>
+  </header>
+
+  <div class="admin-wrap">
+    <!-- KPI 统计 -->
+    <div class="admin-kpis">
+      <div class="admin-card">
+        <div style="font-size:12px; color:var(--text-muted);">注册摄影师总数</div>
+        <div id="kpiTotalUsers" style="font-size:26px; font-weight:800; margin-top:6px;">0</div>
+      </div>
+      <div class="admin-card">
+        <div style="font-size:12px; color:var(--text-muted);">有效付费 VIP 会员</div>
+        <div id="kpiVipUsers" style="font-size:26px; font-weight:800; color:#34d399; margin-top:6px;">0</div>
+      </div>
+      <div class="admin-card">
+        <div style="font-size:12px; color:var(--text-muted);">未售出可用兑换码库存</div>
+        <div id="kpiUnusedCodes" style="font-size:26px; font-weight:800; color:#38bdf8; margin-top:6px;">0</div>
+      </div>
+      <div class="admin-card">
+        <div style="font-size:12px; color:var(--text-muted);">已核销兑换码总数</div>
+        <div id="kpiUsedCodes" style="font-size:26px; font-weight:800; color:#fbbf24; margin-top:6px;">0</div>
+      </div>
+    </div>
+
+    <div class="admin-grid-2">
+      <!-- 左：一键批量生成兑换码 -->
+      <div class="admin-card" style="display:flex; flex-direction:column; gap:12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong style="font-size:15px;">🎟️ 批量生成兑换码（支持闲鱼 / 淘宝 / 发卡网自动发货）</strong>
+        </div>
+
+        <div class="drive-chips">
+          <span style="font-size:12px; color:var(--text-muted); line-height:26px;">快捷套餐：</span>
+          <span class="chip" onclick="applyPlanPreset('体验3天卡', 3, 20)">体验卡 (3天 + 20点数)</span>
+          <span class="chip" onclick="applyPlanPreset('冲浪旺季月卡', 30, 100)">旺季月卡 (30天 + 100点数)</span>
+          <span class="chip" onclick="applyPlanPreset('冲浪俱乐部季卡', 90, 400)">俱乐部季卡 (90天 + 400点数)</span>
+          <span class="chip" onclick="applyPlanPreset('专业版年卡', 365, 2000)">全年无限卡 (365天 + 2000点数)</span>
+          <span class="chip" onclick="applyPlanPreset('云端AI算力加油包', 0, 500)">纯AI点数包 (500点)</span>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group" style="flex:1;">
+            <label>套餐名称：</label>
+            <input id="genPlanName" class="input" value="冲浪旺季月卡" />
+          </div>
+          <div class="form-group" style="width:110px;">
+            <label>生成张数：</label>
+            <input id="genCount" type="number" min="1" max="500" value="10" class="input" />
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group" style="flex:1;">
+            <label>增加会员天数：</label>
+            <input id="genDays" type="number" min="0" max="3650" value="30" class="input" />
+          </div>
+          <div class="form-group" style="flex:1;">
+            <label>赠送云端 AI 点数：</label>
+            <input id="genCredits" type="number" min="0" max="100000" value="100" class="input" />
+          </div>
+          <div class="form-group" style="flex:1.2;">
+            <label>渠道批次标签（可选）：</label>
+            <input id="genBatchTag" class="input" placeholder="如 XIANYU_07 / TAOBAO" />
+          </div>
+        </div>
+
+        <button class="btn btn-success" style="justify-content:center; padding:9px;" onclick="generateBatchCodes()">
+          ✨ 立即批量生成兑换码
+        </button>
+
+        <div id="newCodesResultWrap" style="display:none; flex-direction:column; gap:8px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px;">
+            <span id="newCodesSummary" style="color:#6ee7b7; font-weight:700;"></span>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm btn-primary" onclick="copyGeneratedCodes()">📋 一键复制全部卡密</button>
+              <button class="btn btn-sm" onclick="downloadGeneratedCsv()">📥 下载 CSV</button>
+            </div>
+          </div>
+          <div id="newCodesBox" class="code-box"></div>
+        </div>
+      </div>
+
+      <!-- 右：Supabase 云端连接与微信公众号配置 -->
+      <div class="admin-card" style="display:flex; flex-direction:column; gap:11px;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong style="font-size:15px;">⚙️ Supabase 云端 & 微信公众号配置</strong>
+          <span style="font-size:11px; color:var(--text-muted);">建表脚本见 <code>supabase/SETUP_GUIDE.md</code></span>
+        </div>
+
+        <div style="font-size:12px; color:var(--text-muted); line-height:1.5;">
+          留空 Supabase URL 时默认运行在<strong>本地沙盒模式</strong>（适合本机测试发卡/核销流程）；填入 Supabase URL 与 Anon Key 后立即切换为<strong>云端正式生产环境</strong>。
+        </div>
+
+        <div class="form-group">
+          <label>Supabase Project URL（公开）：</label>
+          <input id="cfgSupabaseUrl" class="input" placeholder="https://xxxx.supabase.co（留空则为本地沙盒模式）" />
+        </div>
+
+        <div class="form-group">
+          <label>Supabase Anon Public Key（客户端公开安全密钥）：</label>
+          <input id="cfgSupabaseAnonKey" class="input" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI..." />
+        </div>
+
+        <div class="form-group">
+          <label>Supabase Service Role Key（⚠️ 仅作者本机产卡查库用，仅存浏览器当前会话，绝不打包进 .exe）：</label>
+          <input id="cfgServiceRoleKey" type="password" class="input" placeholder="正式环境产卡时填入 service_role secret..." onchange="onServiceKeyChange()" />
+        </div>
+
+        <div class="form-row">
+          <div class="form-group" style="flex:1;">
+            <label>微信公众号名称：</label>
+            <input id="cfgMpName" class="input" value="冲浪分片助手公众号" />
+          </div>
+          <div class="form-group" style="width:110px;">
+            <label>触发关键词：</label>
+            <input id="cfgMpKeyword" class="input" value="登录" />
+          </div>
+          <div class="form-group" style="width:130px;">
+            <label>免费试用导出张数：</label>
+            <input id="cfgTrialLimit" type="number" min="0" max="500" value="20" class="input" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>公众号二维码图片地址（可填图床 URL 或放入 static 目录填 <code>/static/mp_qr.png</code>）：</label>
+          <input id="cfgMpQrUrl" class="input" placeholder="可选，客户端登录弹窗将直接展示此二维码" />
+        </div>
+
+        <div class="form-group">
+          <label>客户端购卡引导文案：</label>
+          <input id="cfgPurchaseTip" class="input" value="可前往淘宝 / 闲鱼 / 联系公众号客服获取会员兑换码" />
+        </div>
+
+        <label class="checkbox-label" style="font-size:12px; color:#fcd34d;">
+          <input type="checkbox" id="chkBundleForExe" />
+          同步写入 <code>static/public_auth_config.json</code>（运行 <code>打包EXE.bat</code> 分发给客户前勾选，不包含 Service Role 私钥）
+        </label>
+
+        <button class="btn btn-primary" style="justify-content:center;" onclick="saveBackendConfig()">
+          💾 保存认证与公众号配置
+        </button>
+      </div>
+    </div>
+
+    <!-- 底部：兑换码库存与核销流水表 + 注册用户表 -->
+    <div class="admin-card" style="display:flex; flex-direction:column; gap:10px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong style="font-size:14px;">📋 兑换码库存与核销记录（最近 200 条 · 点击卡密即可复制去工作台测试激活）</strong>
+        <button class="btn btn-sm" onclick="loadDashboard()">🔄 刷新数据</button>
+      </div>
+      <div id="codesTableWrap" style="max-height:300px; overflow-y:auto;"></div>
+    </div>
+
+    <div class="admin-card" style="display:flex; flex-direction:column; gap:10px;">
+      <strong style="font-size:14px;">👥 已注册摄影师账号列表</strong>
+      <div id="usersTableWrap" style="max-height:260px; overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <div id="toastBox" class="toast"></div>
+
+  <script>
+    let lastGeneratedList = [];
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+    function showToast(msg, ms = 3200) {
+      const box = document.getElementById("toastBox");
+      box.textContent = msg;
+      box.classList.add("show");
+      clearTimeout(box._t);
+      box._t = setTimeout(() => box.classList.remove("show"), ms);
+    }
+    async function api(url, method = "GET", body = null) {
+      const opts = { method, headers: {} };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const r = await fetch(url, opts);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+      return d;
+    }
+
+    function applyPlanPreset(name, days, credits) {
+      document.getElementById("genPlanName").value = name;
+      document.getElementById("genDays").value = days;
+      document.getElementById("genCredits").value = credits;
+    }
+
+    function onServiceKeyChange() {
+      const k = document.getElementById("cfgServiceRoleKey").value.trim();
+      sessionStorage.setItem("surf_admin_srv_key", k);
+      loadDashboard();
+    }
+
+    async function loadDashboard() {
+      try {
+        const srvKey = document.getElementById("cfgServiceRoleKey").value.trim() || sessionStorage.getItem("surf_admin_srv_key") || "";
+        if (srvKey && !document.getElementById("cfgServiceRoleKey").value) {
+          document.getElementById("cfgServiceRoleKey").value = srvKey;
+        }
+        const data = await api("/api/admin/dashboard", "POST", { supabase_service_key: srvKey });
+
+        const pill = document.getElementById("adminModePill");
+        if (data.mode === "supabase") {
+          pill.textContent = "☁️ Supabase 云端正式环境";
+          pill.style.color = "#6ee7b7";
+        } else {
+          pill.textContent = "🧪 本地沙盒仿真模式（开箱即测）";
+          pill.style.color = "#ddd6fe";
+        }
+
+        const st = data.stats || {};
+        document.getElementById("kpiTotalUsers").textContent = st.total_users ?? 0;
+        document.getElementById("kpiVipUsers").textContent = st.vip_users ?? 0;
+        document.getElementById("kpiUnusedCodes").textContent = st.unused_codes ?? 0;
+        document.getElementById("kpiUsedCodes").textContent = st.used_codes ?? 0;
+
+        const cfg = data.config || {};
+        if (cfg.supabase_url !== undefined) document.getElementById("cfgSupabaseUrl").value = cfg.supabase_url || "";
+        if (cfg.supabase_anon_key !== undefined) document.getElementById("cfgSupabaseAnonKey").value = cfg.supabase_anon_key || "";
+        if (cfg.wechat_mp_name) document.getElementById("cfgMpName").value = cfg.wechat_mp_name;
+        if (cfg.wechat_reply_keyword) document.getElementById("cfgMpKeyword").value = cfg.wechat_reply_keyword;
+        if (cfg.wechat_qr_image_url !== undefined) document.getElementById("cfgMpQrUrl").value = cfg.wechat_qr_image_url || "";
+        if (cfg.free_trial_export_limit !== undefined) document.getElementById("cfgTrialLimit").value = cfg.free_trial_export_limit;
+        if (cfg.purchase_tip) document.getElementById("cfgPurchaseTip").value = cfg.purchase_tip;
+
+        renderCodesTable(data.codes || [], data.needs_service_key);
+        renderUsersTable(data.users || [], data.needs_service_key);
+      } catch (e) {
+        showToast("加载后台数据失败: " + e.message, 4500);
+      }
+    }
+
+    function renderCodesTable(codes, needsSrvKey) {
+      const wrap = document.getElementById("codesTableWrap");
+      if (needsSrvKey) {
+        wrap.innerHTML = `<div style="padding:20px; text-align:center; color:#fcd34d; font-size:13px;">已连接 Supabase 云端，请在右上角填入 <code>Supabase Service Role Key</code> 以查看云端卡密库存与批量产卡。</div>`;
+        return;
+      }
+      if (!codes.length) {
+        wrap.innerHTML = `<div style="padding:22px; text-align:center; color:var(--text-muted); font-size:13px;">暂无兑换码，请在左上方点击「✨ 立即批量生成兑换码」</div>`;
+        return;
+      }
+      wrap.innerHTML = `
+        <table class="bench-table">
+          <thead>
+            <tr>
+              <th>兑换码 (点击复制)</th>
+              <th>套餐名称</th>
+              <th>权益明细</th>
+              <th>批次号</th>
+              <th>状态</th>
+              <th>核销用户 / 时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${codes.map((c) => {
+              const stHtml = c.status === 0
+                ? `<span style="color:#34d399; font-weight:700;">● 未售出可用</span>`
+                : c.status === 1
+                ? `<span style="color:#94a3b8;">✓ 已核销</span>`
+                : `<span style="color:#f87171;">✕ 已作废</span>`;
+              return `
+                <tr>
+                  <td>
+                    <code style="cursor:pointer; color:#38bdf8; font-weight:700;" title="点击复制此兑换码" onclick="copySingleCode('${escapeHtml(c.code)}')">${escapeHtml(c.code)}</code>
+                  </td>
+                  <td>${escapeHtml(c.plan_name)}</td>
+                  <td>+${c.add_days}天 / +${c.add_credits}点</td>
+                  <td><code>${escapeHtml(c.batch_tag)}</code></td>
+                  <td>${stHtml}</td>
+                  <td>${c.status === 1 ? `${escapeHtml(c.used_by_nickname)} (${escapeHtml(c.used_str)})` : "-"}</td>
+                </tr>
+              `;
+            }).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    function renderUsersTable(users, needsSrvKey) {
+      const wrap = document.getElementById("usersTableWrap");
+      if (needsSrvKey) {
+        wrap.innerHTML = `<div style="padding:16px; text-align:center; color:var(--text-muted); font-size:12px;">填入 Service Role Key 后显示云端注册用户</div>`;
+        return;
+      }
+      if (!users.length) {
+        wrap.innerHTML = `<div style="padding:18px; text-align:center; color:var(--text-muted); font-size:13px;">暂未有摄影师登录注册</div>`;
+        return;
+      }
+      wrap.innerHTML = `
+        <table class="bench-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>昵称</th>
+              <th>微信 OpenID</th>
+              <th>会员状态</th>
+              <th>到期时间</th>
+              <th>AI 点数</th>
+              <th>注册时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${users.map((u) => `
+              <tr>
+                <td>#${u.id}</td>
+                <td><strong>${escapeHtml(u.nickname)}</strong></td>
+                <td><code style="font-size:11px;">${escapeHtml(u.wechat_openid)}</code></td>
+                <td>${u.is_vip ? `<span style="color:#34d399;font-weight:700;">👑 VIP会员</span>` : `<span style="color:var(--text-muted);">免费版</span>`}</td>
+                <td>${escapeHtml(u.vip_expire_str)}</td>
+                <td>${u.ai_credits}</td>
+                <td>${escapeHtml(u.created_str)}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    async function copySingleCode(code) {
+      try {
+        await navigator.clipboard.writeText(code);
+        showToast(`📋 已复制兑换码：${code}（现在可回工作台登录测试激活！）`);
+      } catch (_) {
+        prompt("复制兑换码：", code);
+      }
+    }
+
+    async function generateBatchCodes() {
+      const plan_name = document.getElementById("genPlanName").value.trim() || "专业版月卡";
+      const count = parseInt(document.getElementById("genCount").value, 10) || 10;
+      const add_days = parseInt(document.getElementById("genDays").value, 10) || 0;
+      const add_credits = parseInt(document.getElementById("genCredits").value, 10) || 0;
+      const batch_tag = document.getElementById("genBatchTag").value.trim();
+      const supabase_service_key = document.getElementById("cfgServiceRoleKey").value.trim();
+
+      try {
+        const res = await api("/api/admin/generate-cdkeys", "POST", {
+          plan_name,
+          count,
+          add_days,
+          add_credits,
+          batch_tag,
+          supabase_service_key,
+        });
+        lastGeneratedList = res.codes || [];
+        document.getElementById("newCodesResultWrap").style.display = "flex";
+        document.getElementById("newCodesSummary").textContent =
+          `✅ 成功生成 ${res.generated_count} 张【${res.plan_name}】(+${res.add_days}天 / +${res.add_credits}点)：`;
+        document.getElementById("newCodesBox").textContent = lastGeneratedList.join("\n");
+        showToast(`🎉 已生成 ${res.generated_count} 张兑换码！`);
+        await loadDashboard();
+      } catch (e) {
+        showToast(e.message, 4800);
+      }
+    }
+
+    async function copyGeneratedCodes() {
+      if (!lastGeneratedList.length) return;
+      const txt = lastGeneratedList.join("\n");
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast(`📋 已复制全部 ${lastGeneratedList.length} 张卡密，可直接粘贴至自动发货后台！`);
+      } catch (_) {
+        prompt("请复制卡密：", txt);
+      }
+    }
+
+    function downloadGeneratedCsv() {
+      if (!lastGeneratedList.length) return;
+      const plan = document.getElementById("genPlanName").value.trim();
+      const days = document.getElementById("genDays").value;
+      const credits = document.getElementById("genCredits").value;
+      const rows = ["兑换码,套餐名称,增加天数,增加AI点数", ...lastGeneratedList.map((c) => `${c},${plan},${days},${credits}`)];
+      const blob = new Blob(["\uFEFF" + rows.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `SurfSnap兑换码_${plan}_${lastGeneratedList.length}张.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    async function saveBackendConfig() {
+      try {
+        await api("/api/admin/auth-config", "POST", {
+          supabase_url: document.getElementById("cfgSupabaseUrl").value.trim(),
+          supabase_anon_key: document.getElementById("cfgSupabaseAnonKey").value.trim(),
+          wechat_mp_name: document.getElementById("cfgMpName").value.trim(),
+          wechat_reply_keyword: document.getElementById("cfgMpKeyword").value.trim(),
+          wechat_qr_image_url: document.getElementById("cfgMpQrUrl").value.trim(),
+          free_trial_export_limit: parseInt(document.getElementById("cfgTrialLimit").value, 10) || 20,
+          purchase_tip: document.getElementById("cfgPurchaseTip").value.trim(),
+          bundle_for_exe: document.getElementById("chkBundleForExe").checked,
+        });
+        showToast("✅ 配置已保存！");
+        await loadDashboard();
+      } catch (e) {
+        showToast("保存失败: " + e.message, 4500);
+      }
+    }
+
+    window.addEventListener("DOMContentLoaded", loadDashboard);
+  </script>
+</body>
+</html>

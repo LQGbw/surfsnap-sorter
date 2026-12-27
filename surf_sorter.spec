@@ -17,10 +17,11 @@ if os.path.exists("models"):
 
 binaries = []
 binaries += collect_dynamic_libs("onnxruntime")
-try:
-    binaries += collect_dynamic_libs("rawpy")
-except Exception:
-    pass
+for _pkg in ("rawpy", "pillow_heif"):
+    try:
+        binaries += collect_dynamic_libs(_pkg)
+    except Exception:
+        pass
 
 a = Analysis(
     ["run.py"],
@@ -41,6 +42,7 @@ a = Analysis(
         "multipart",
         "rawpy",
         "exifread",
+        "pillow_heif",
     ],
     hookspath=[],
     hooksconfig={},

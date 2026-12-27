@@ -54,7 +54,11 @@ _LOCAL_SIGN_SALT = b"SurfSnapSorter_OfflineLicense_v1_2026_Salt"
 
 
 def get_machine_info() -> dict[str, str]:
-    """读取 Windows 注册表 MachineGuid 生成稳定的 16 位设备硬件码（不弹 PowerShell/WMIC 黑框）。"""
+    """跨平台读取稳定设备硬件码：
+    - Windows：读取注册表 MachineGuid（免管理员权限、无黑框闪烁）；
+    - macOS：读取 IOPlatformUUID（避免切换 Wi-Fi/网口导致 MAC 地址变化）；
+    - 其他系统：回退 uuid.getnode() + 主机名。
+    """
     raw_guid = ""
     if os.name == "nt":
         try:
@@ -70,14 +74,31 @@ def get_machine_info() -> dict[str, str]:
                 raw_guid = str(val or "").strip()
         except Exception:
             raw_guid = ""
+    elif platform.system() == "Darwin":
+        try:
+            import re
+            import subprocess
+
+            out = subprocess.check_output(
+                ["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                text=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            )
+            m = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+            if m:
+                raw_guid = m.group(1).strip()
+        except Exception:
+            raw_guid = ""
 
     if not raw_guid:
         raw_guid = f"{uuid.getnode()}-{platform.node()}-{platform.machine()}"
 
     digest = hashlib.sha256(f"SurfSnapMachine::{raw_guid}".encode("utf-8")).hexdigest().upper()[:14]
     machine_id = f"SN-{digest[:4]}-{digest[4:9]}-{digest[9:14]}"
-    host = socket.gethostname() or platform.node() or "Windows-PC"
-    device_name = f"{host} ({platform.system()} {platform.release()})"
+    host = socket.gethostname() or platform.node() or ("Mac" if platform.system() == "Darwin" else "Windows-PC")
+    os_label = "macOS" if platform.system() == "Darwin" else platform.system()
+    device_name = f"{host} ({os_label} {platform.release()})"
     return {"machine_id": machine_id, "device_name": device_name}
 
 

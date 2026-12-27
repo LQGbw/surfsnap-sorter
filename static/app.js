@@ -114,9 +114,11 @@ function renderSessionDropdown(sessions) {
   const sel = document.getElementById("sessionSelect");
   const isEn = window.currentLang === "en";
   if (!sessions.length) {
+    sel.style.display = "none";
     sel.innerHTML = `<option value="">${escapeHtml(window.t("dyn_no_session_opt"))}</option>`;
     return;
   }
+  sel.style.display = "";
   sel.innerHTML = sessions
     .map(
       (s) =>
@@ -258,7 +260,12 @@ async function submitScan() {
     state.sessionId = res.session_id;
     renderSessionDropdown(info.sessions || []);
     await loadSession(res.session_id);
-    showToast(`导入成功：共 ${res.photo_count} 张照片，自动聚合为 ${res.burst_count} 组连拍！`);
+    if (res.photo_count > 0) {
+      showToast(`导入成功：共 ${res.photo_count} 张照片，正在自动发现本场人物...`, 3200);
+      await runAutoCluster();
+    } else {
+      showToast("未在该目录中扫描到可识别的照片文件", 3600);
+    }
   } catch (err) {
     showToast("导入失败: " + err.message, 4200);
   }
@@ -289,6 +296,8 @@ async function loadSession(sessionId, keepSelection = false) {
       brandIcon.textContent = Array.from(data.scene_profile.name)[0] || "🏄";
     }
     document.getElementById("btnAutoCluster").disabled = data.photos.length === 0;
+    const btnRV = document.getElementById("btnRoleVerify");
+    if (btnRV) btnRV.disabled = data.photos.length === 0;
     document.getElementById("btnAutoClassify").disabled = data.photos.length === 0;
     document.getElementById("btnExport").disabled = data.photos.length === 0;
 
@@ -347,6 +356,12 @@ function renderSidebar() {
   document.getElementById("cntAll").textContent = st.total_photos;
   document.getElementById("cntReview").textContent = st.needs_review_photos;
   document.getElementById("cntUnassigned").textContent = st.unassigned_photos;
+
+  const qThresh = document.getElementById("quotaThresholdBadge");
+  if (qThresh) {
+    const tNum = st.min_target_photos || 15;
+    qThresh.textContent = window.currentLang === "en" ? `(<${tNum})` : `(<${tNum}张)`;
+  }
 
   const lowBadge = document.getElementById("cntLowPhoto");
   if (lowBadge) {
@@ -1285,25 +1300,41 @@ function stepInspectPhoto(delta) {
 
 // ==================== AI 自动发现人物与三重信号智能分拣 ====================
 
+let _pendingClusterCanCancel = false;
+
 async function runAutoCluster() {
   if (!state.sessionId) return;
   try {
     const { job_id } = await api(`/api/sessions/${state.sessionId}/auto-cluster`, "POST", {
       default_class_id: state.classes.length === 1 ? state.classes[0].id : null,
       max_new_students: 25,
+      auto_classify_after: false,
     });
-    const res = await waitJob(job_id, "✨ 正在抽帧扫描全卡面孔并自动聚类归档...");
+    const res = await waitJob(job_id, "✨ 正在扫描面孔...");
     await loadSession(state.sessionId, false);
-    showToast(`自动发现 ${res.created_students} 位冲浪人物并已完成全卡连拍初步分拣！可在左侧改名并拖入对应教练课堂`, 4500);
+    _pendingClusterCanCancel = Number(res.created_students || 0) > 0;
+    if (_pendingClusterCanCancel) {
+      showToast(`新发现 ${res.created_students} 位人物，可核对采用或一键取消本次认人`, 3800);
+    } else {
+      showToast("未发现更多新人物，已打开当前人物列表", 3000);
+    }
+    openRoleVerifyModal(_pendingClusterCanCancel);
   } catch (err) {
     showToast("自动发现人物失败: " + err.message, 4200);
   }
 }
 
+async function cancelLastClusterRun() {
+  closeModal("roleVerifyModal");
+  _pendingClusterCanCancel = false;
+  await runUndo();
+  showToast("已取消本次自动认人，恢复到操作前的人物列表");
+}
+
 async function runAutoClassify() {
   if (!state.sessionId) return;
   if (state.students.length === 0) {
-    return showToast("请先点开几张岸边定妆照绑定学员，或点击“✨ 自动发现人物”！", 3800);
+    return showToast("请先识别或添加人物后再开始分拣！", 3600);
   }
   try {
     const { job_id } = await api(`/api/sessions/${state.sessionId}/auto-classify`, "POST", {
@@ -1311,16 +1342,33 @@ async function runAutoClassify() {
       enable_clothing_fallback: true,
       clear_previous_auto: true,
     });
-    const res = await waitJob(job_id, "🚀 正在运行人脸 + 连拍传播 + 防晒服衣着三重识别...");
+    const res = await waitJob(job_id, "🚀 正在按人物自动分类照片...");
     await loadSession(state.sessionId, false);
-    const swapNote = res.board_swap_rescued ? `（含中途换板自动豁免找回 ${res.board_swap_rescued} 张）` : "";
-    showToast(
-      `分拣完成！仅推理 ${res.ai_inferred_frames} 张代表帧：人脸命中 ${res.face_direct_matched} 处，连拍关联 ${res.burst_propagated} 张，板色+衣着找回背影 ${res.board_cloth_matched ?? res.clothing_fallback_matched} 张${swapNote}！`,
-      5600
-    );
+    const totalMatched =
+      (res.face_direct_matched || 0) +
+      (res.burst_propagated || 0) +
+      (res.board_cloth_matched ?? res.clothing_fallback_matched ?? 0);
+    const bar = document.getElementById("classifyConfirmBar");
+    const txt = document.getElementById("classifyConfirmText");
+    if (bar && txt) {
+      txt.textContent = `✨ 本次自动分人完成（共归类 ${totalMatched} 处）：可浏览检查效果，不满意可一键取消回退`;
+      bar.style.display = "flex";
+    }
+    showToast(`分拣完成！如对本次结果不满意，可点击上方「取消本次分人」一键回退`, 4500);
   } catch (err) {
     showToast("智能分拣失败: " + err.message, 4200);
   }
+}
+
+async function cancelLastClassifyRun() {
+  dismissClassifyConfirmBar();
+  await runUndo();
+  showToast("已取消本次自动分人，恢复到分拣前状态");
+}
+
+function dismissClassifyConfirmBar() {
+  const bar = document.getElementById("classifyConfirmBar");
+  if (bar) bar.style.display = "none";
 }
 
 // ==================== 导出与百度网盘直出 ====================
@@ -1417,7 +1465,7 @@ function openAvatarZoomModal(studentId) {
   if (!s) return;
 
   document.getElementById("zoomStudentId").value = s.id;
-  document.getElementById("zoomModalTitle").textContent = `🔍 学员样貌放大核对：${s.name}（共 ${s.photo_count} 张照片）`;
+  document.getElementById("zoomModalTitle").textContent = `🔍 ${s.name}（${s.photo_count} 张）`;
   document.getElementById("zoomNameInput").value = s.name;
 
   const clsSel = document.getElementById("zoomClassSelect");
@@ -1435,8 +1483,21 @@ function openAvatarZoomModal(studentId) {
   bigAvatar.style.display = s.avatar_url || s.best_photo_url ? "block" : "none";
 
   const fullImg = document.getElementById("zoomFullPhotoImg");
-  const samples = s.sample_photos || [];
-  const mainUrl = s.best_photo_url || (samples[0] && samples[0].thumb_url) || s.avatar_url || "";
+  let samples = s.sample_photos ? [...s.sample_photos] : [];
+  // 在尚未执行全卡分拣的「核对人物」阶段，自动从该人物绑定的参考帧 (references.photo_id) 提取全身大图预览！
+  if (samples.length === 0 && Array.isArray(s.references)) {
+    const seenPids = new Set();
+    for (const r of s.references) {
+      if (r.photo_id && !seenPids.has(r.photo_id)) {
+        const pObj = state.photos.find((p) => p.id === r.photo_id);
+        if (pObj) {
+          seenPids.add(r.photo_id);
+          samples.push({ id: pObj.id, stem: pObj.stem, thumb_url: pObj.thumb_url });
+        }
+      }
+    }
+  }
+  const mainUrl = (samples[0] && samples[0].thumb_url) || s.best_photo_url || s.avatar_url || "";
   fullImg.src = mainUrl;
 
   const strip = document.getElementById("zoomSamplesStrip");
@@ -1456,7 +1517,70 @@ function openAvatarZoomModal(studentId) {
     strip.innerHTML = `<span style="font-size:12px; color:#64748b;">该角色暂未归入照片</span>`;
   }
 
+  renderZoomRefAnchors(s);
   openModal("avatarZoomModal");
+}
+
+function renderZoomRefAnchors(s) {
+  const box = document.getElementById("zoomRefAnchorsStrip");
+  if (!box) return;
+  const refs = s.references || [];
+  if (!refs.length) {
+    box.innerHTML = `<span style="font-size:11px; color:#64748b;">暂无逐条记录的参考图锚点（可点上方补充上传）</span>`;
+    return;
+  }
+  const srcMap = { manual: "人工", upload: "上传", cluster: "聚类", auto_learned: "自动学习" };
+  box.innerHTML = refs
+    .map(
+      (r) => `
+      <div style="position:relative; width:50px; height:50px; border-radius:6px; overflow:hidden; border:1px solid ${r.source === "auto_learned" ? "#f59e0b" : "#38bdf8"}; background:#0f172a;" title="${srcMap[r.source] || r.source}">
+        ${r.thumb_url ? `<img src="${escapeHtml(r.thumb_url)}" style="width:100%; height:100%; object-fit:cover;" />` : `<div style="font-size:10px; color:#94a3b8; display:flex; align-items:center; justify-content:center; height:100%;">特征</div>`}
+        <span style="position:absolute; left:0; bottom:0; right:0; background:rgba(0,0,0,0.68); color:#e2e8f0; font-size:9px; text-align:center;">${srcMap[r.source] || r.source}</span>
+        <button onclick="deleteStudentRefAnchor(${s.id}, '${escapeHtml(r.id)}', true)" title="剔除此条参考特征" style="position:absolute; top:0; right:0; width:16px; height:16px; border:none; background:rgba(239,68,68,0.88); color:#fff; font-size:10px; cursor:pointer; line-height:1;">×</button>
+      </div>`
+    )
+    .join("");
+}
+
+async function deleteStudentRefAnchor(studentId, refId, refreshZoom = false) {
+  try {
+    await api(`/api/students/${studentId}/references/${refId}`, "DELETE");
+    await loadSession(state.sessionId, true);
+    const updated = state.students.find((x) => x.id === studentId);
+    if (refreshZoom && updated) renderZoomRefAnchors(updated);
+    if (document.getElementById("roleVerifyModal")?.classList.contains("open")) {
+      renderRoleVerifyGrid();
+    }
+    showToast("已剔除该条参考特征并重算角色向量池");
+  } catch (err) {
+    showToast("剔除失败: " + err.message);
+  }
+}
+
+async function clearZoomAutoLearnedRefs() {
+  const sid = Number(document.getElementById("zoomStudentId").value);
+  if (!sid) return;
+  try {
+    await api(`/api/students/${sid}/clear-auto-learned`, "POST");
+    await loadSession(state.sessionId, true);
+    const updated = state.students.find((x) => x.id === sid);
+    if (updated) renderZoomRefAnchors(updated);
+    showToast("已洗掉自动学习的特征，仅保留人工确认的干净参考图！");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function saveZoomStudentAsClubCoach() {
+  const sid = Number(document.getElementById("zoomStudentId").value);
+  if (!sid) return;
+  try {
+    const res = await api(`/api/club-coaches/from-student/${sid}`, "POST");
+    await loadSession(state.sessionId, true);
+    showToast(`已将 [${res.coach.name}] 存入俱乐部常驻教练库！以后每次导新卡将自动识别并隔离教练`, 4200);
+  } catch (err) {
+    showToast("保存常驻教练失败: " + err.message);
+  }
 }
 
 function switchZoomSamplePhoto(el, url) {
@@ -1479,7 +1603,10 @@ async function saveZoomStudentEdit() {
     await api(`/api/students/${sid}`, "PUT", { name, class_id, board_color, is_staff });
     closeModal("avatarZoomModal");
     await loadSession(state.sessionId, true);
-    showToast(`已保存 [${name}] 的信息与所属课堂组别`);
+    if (document.getElementById("roleVerifyModal")?.classList.contains("open")) {
+      renderRoleVerifyGrid();
+    }
+    showToast(`已保存 [${name}]`);
   } catch (err) {
     showToast(err.message);
   }
@@ -2615,4 +2742,364 @@ async function submitLogout() {
   renderAuthTopbarBadge();
   renderAuthModalContent();
   showToast("已退出当前账号");
+}
+
+
+// ==================== 本地离线 AI 模型选型与硬件加速 ====================
+
+let _selectedModelProfileId = "fast_light";
+
+async function openModelModal() {
+  try {
+    const ov = await api("/api/models/config");
+    _selectedModelProfileId = ov.active_profile || "fast_light";
+    renderModelModalContent(ov);
+    openModal("modelModal");
+  } catch (err) {
+    showToast("加载模型配置失败: " + err.message);
+  }
+}
+
+function renderModelModalContent(ov) {
+  const hwBanner = document.getElementById("modelHwStatusBanner");
+  const listEl = document.getElementById("modelProfilesList");
+  const hwChk = document.getElementById("chkModelHwAccel");
+  if (hwChk) hwChk.checked = Boolean(ov.use_hw_accel);
+  const osnetChk = document.getElementById("chkEnableOsnetReid");
+  if (osnetChk) osnetChk.checked = Boolean(ov.enable_osnet_reid);
+  const osnetBadge = document.getElementById("osnetReadyBadge");
+  const osnetBtn = document.getElementById("btnDownloadOsnet");
+  if (osnetBadge) {
+    osnetBadge.textContent = ov.osnet_ready ? "✅ 已就绪" : "☁️ 未下载";
+    osnetBadge.style.background = ov.osnet_ready ? "rgba(16,185,129,0.2)" : "rgba(245,158,11,0.2)";
+    osnetBadge.style.color = ov.osnet_ready ? "#34d399" : "#fbbf24";
+  }
+  if (osnetBtn) osnetBtn.style.display = ov.osnet_ready ? "none" : "inline-flex";
+
+  if (hwBanner) {
+    const provs = (ov.available_providers || []).join(" / ") || "CPUExecutionProvider";
+    hwBanner.innerHTML = `
+      <div>当前激活引擎：<strong>${escapeHtml(ov.active_profile)}</strong> ｜ 当前硬件后端：<code style="color:#34d399;">${escapeHtml(ov.active_provider || "CPUExecutionProvider")}</code></div>
+      <div style="margin-top:4px; color:#94a3b8;">本机可用 ONNX 加速后端：${escapeHtml(provs)}</div>
+    `;
+  }
+
+  if (listEl) {
+    listEl.innerHTML = (ov.profiles || [])
+      .map((p) => {
+        const isSel = p.id === _selectedModelProfileId;
+        const badge = p.ready
+          ? `<span class="badge" style="background:rgba(16,185,129,0.2); color:#34d399;">✅ 已下载离线就绪</span>`
+          : `<span class="badge badge-warn">☁️ 需首次下载 (${escapeHtml(p.size_label)})</span>`;
+        return `
+          <div onclick="selectModelProfileCard('${escapeHtml(p.id)}')" style="cursor:pointer; padding:12px 14px; border-radius:9px; border:2px solid ${isSel ? "#10b981" : "var(--border)"}; background:${isSel ? "rgba(16,185,129,0.09)" : "var(--bg-app)"};">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div style="font-weight:700; font-size:14px;">
+                <input type="radio" name="modelProfileRadio" ${isSel ? "checked" : ""} style="margin-right:6px;" />
+                ${escapeHtml(p.name)}
+              </div>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <span class="badge" style="background:rgba(56,189,248,0.16); color:#7dd3fc;">${escapeHtml(p.license)}</span>
+                ${badge}
+              </div>
+            </div>
+            <div style="font-size:12px; color:#94a3b8; margin-top:6px; line-height:1.5;">${escapeHtml(p.desc)}</div>
+            ${
+              !p.ready
+                ? `<div style="margin-top:8px;"><button class="btn btn-sm btn-primary" onclick="event.stopPropagation(); downloadModelProfileNow('${escapeHtml(p.id)}')">⬇️ 立即下载该档位离线权重 (${escapeHtml(p.size_label)})</button></div>`
+                : ""
+            }
+          </div>
+        `;
+      })
+      .join("");
+  }
+}
+
+function selectModelProfileCard(pid) {
+  _selectedModelProfileId = pid;
+  api("/api/models/config").then((ov) => renderModelModalContent(ov)).catch(() => {});
+}
+
+async function downloadModelProfileNow(pid) {
+  try {
+    const { job_id } = await api("/api/models/download", "POST", { profile_id: pid });
+    const ov = await waitJob(job_id, `⬇️ 正在下载 ${pid} 离线 ONNX 模型权重...`);
+    _selectedModelProfileId = pid;
+    renderModelModalContent(ov);
+    showToast("模型权重下载完成！现在可以点击「应用所选模型档位」启用", 4000);
+  } catch (err) {
+    showToast("下载模型失败: " + err.message, 4500);
+  }
+}
+
+async function saveSelectedModelProfile() {
+  const useHw = document.getElementById("chkModelHwAccel")?.checked ?? true;
+  const enableOsnet = document.getElementById("chkEnableOsnetReid")?.checked ?? false;
+  try {
+    const ov = await api("/api/models/config", "PUT", {
+      profile_id: _selectedModelProfileId,
+      use_hw_accel: useHw,
+      enable_osnet_reid: enableOsnet,
+      reset_session_cache: true,
+      session_id: state.sessionId || null,
+    });
+    closeModal("modelModal");
+    if (enableOsnet && !ov.osnet_ready) {
+      showToast("已开启 OSNet 人体 Re-ID，正在下载 ~1.5MB 权重...", 3000);
+      await downloadModelProfileNow("osnet_reid");
+    }
+    if (!ov.ready) {
+      showToast("已切换档位，正在自动下载缺失的离线模型权重...", 3200);
+      await downloadModelProfileNow(_selectedModelProfileId);
+    } else {
+      showToast(`已切换至 ${ov.active_profile} 离线模型档位！重新点击「🚀 本地分拣」即可按新模型生效`, 4200);
+    }
+  } catch (err) {
+    showToast("切换模型失败: " + err.message);
+  }
+}
+
+// ==================== 两段式角色精细化核对台 & 俱乐部常驻教练库 ====================
+
+async function openRoleVerifyModal(canCancelCluster = false) {
+  if (!state.sessionId) return;
+  const cancelBtn = document.getElementById("btnCancelClusterRun");
+  if (cancelBtn) cancelBtn.style.display = canCancelCluster ? "inline-flex" : "none";
+  await renderClubCoachesStrip();
+  renderRoleVerifyGrid();
+  openModal("roleVerifyModal");
+}
+
+async function renderClubCoachesStrip() {
+  const strip = document.getElementById("clubCoachesStrip");
+  if (!strip) return;
+  try {
+    const res = await api("/api/club-coaches");
+    const coaches = res.coaches || [];
+    if (!coaches.length) {
+      strip.style.display = "none";
+      return;
+    }
+    strip.style.display = "block";
+    strip.innerHTML = `
+      <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+        <div><strong>🧢 门店常驻教练库 (${coaches.length}人)：</strong><span style="color:#94a3b8;">每次导新卡会自动载入并隔离以下教练</span></div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:6px;">
+        ${coaches
+          .map(
+            (c) => `
+          <span style="display:inline-flex; align-items:center; gap:5px; background:rgba(245,158,11,0.14); border:1px solid rgba(245,158,11,0.35); border-radius:20px; padding:3px 9px; font-size:12px;">
+            ${c.avatar_url ? `<img src="${escapeHtml(c.avatar_url)}" style="width:20px; height:20px; border-radius:50%; object-fit:cover;" />` : "🧢"}
+            <span>${escapeHtml(c.name)}</span>
+            <button onclick="deleteClubCoachById(${c.id})" title="从常驻教练库移除" style="background:none; border:none; color:#fca5a5; cursor:pointer; font-size:12px;">×</button>
+          </span>`
+          )
+          .join("")}
+      </div>
+    `;
+  } catch (_) {
+    strip.style.display = "none";
+  }
+}
+
+async function deleteClubCoachById(coachId) {
+  try {
+    await api(`/api/club-coaches/${coachId}`, "DELETE");
+    await renderClubCoachesStrip();
+    showToast("已从常驻教练库移除");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function importClubCoachesNow() {
+  if (!state.sessionId) return;
+  try {
+    const res = await api(`/api/sessions/${state.sessionId}/import-club-coaches`, "POST");
+    await loadSession(state.sessionId, true);
+    renderRoleVerifyGrid();
+    showToast(res.added > 0 ? `已载入 ${res.added} 位常驻教练！` : "常驻教练库中的教练已在当前批次中（或教练库为空）");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function renderRoleVerifyGrid() {
+  const grid = document.getElementById("roleVerifyGrid");
+  if (!grid) return;
+  if (!state.students.length) {
+    grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:30px; color:#94a3b8;">当前还没有角色，请先点击「✨ 自动发现人物」或在左侧添加学员。</div>`;
+    return;
+  }
+
+  const clsOpts = buildClassSelectOptionsHtml("-- 未分班 --");
+  const boardOpts = buildBoardColorOptionsHtml("-- 自动识别板色 --");
+
+  grid.innerHTML = state.students
+    .map((s) => {
+      const refs = (s.references || []).slice(0, 6);
+      const refHtml = refs.length
+        ? refs
+            .map(
+              (r) => `
+            <div style="position:relative; width:42px; height:42px; border-radius:5px; overflow:hidden; border:1px solid var(--border); background:#0f172a; cursor:pointer;" onclick="openAvatarZoomModal(${s.id})" title="点击放大看全身原图">
+              ${r.thumb_url ? `<img src="${escapeHtml(r.thumb_url)}" style="width:100%; height:100%; object-fit:cover;" />` : `<span style="font-size:10px; color:#64748b;">特征</span>`}
+              <button onclick="event.stopPropagation(); deleteStudentRefAnchor(${s.id}, '${escapeHtml(r.id)}', false)" title="剔除此参考图" style="position:absolute; top:0; right:0; width:14px; height:14px; border:none; background:rgba(239,68,68,0.88); color:#fff; font-size:9px; cursor:pointer; line-height:1;">×</button>
+            </div>`
+            )
+            .join("")
+        : `<span style="font-size:11px; color:#64748b;">无参考图</span>`;
+
+      return `
+        <div style="background:var(--bg-app); border:1px solid ${s.is_staff ? "rgba(245,158,11,0.55)" : "var(--border)"}; border-radius:9px; padding:10px; display:flex; flex-direction:column; gap:8px;">
+          <div style="display:flex; gap:10px; align-items:center;">
+            <img src="${escapeHtml(s.avatar_url || s.best_photo_url || "")}" onclick="openAvatarZoomModal(${s.id})" title="点击放大查看全身原图" style="width:52px; height:52px; border-radius:8px; object-fit:cover; background:#1e293b; cursor:pointer; flex-shrink:0;" />
+            <div style="flex:1; min-width:0; display:flex; flex-direction:column; gap:5px;">
+              <input class="input" style="padding:4px 7px; font-size:13px; font-weight:700;" value="${escapeHtml(s.name)}" onchange="quickUpdateVerifyStudent(${s.id}, {name: this.value})" />
+              <div style="display:flex; gap:5px;">
+                <select class="select" style="padding:3px 5px; font-size:11.5px; flex:1;" onchange="quickUpdateVerifyStudent(${s.id}, {class_id: this.value ? Number(this.value) : null})">
+                  ${clsOpts.replace(`value="${s.class_id || ""}"`, `value="${s.class_id || ""}" selected`)}
+                </select>
+                <select class="select" style="padding:3px 5px; font-size:11.5px; width:108px;" onchange="quickUpdateVerifyStudent(${s.id}, {board_color: this.value})">
+                  ${boardOpts.replace(`value="${s.board_color || ""}"`, `value="${s.board_color || ""}" selected`)}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center;">
+            ${refHtml}
+          </div>
+
+          <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border); padding-top:7px; gap:6px; flex-wrap:wrap;">
+            <label style="display:inline-flex; align-items:center; gap:4px; font-size:12px; color:${s.is_staff ? "#fde68a" : "#cbd5e1"}; cursor:pointer;">
+              <input type="checkbox" ${s.is_staff ? "checked" : ""} onchange="quickUpdateVerifyStudent(${s.id}, {is_staff: this.checked})" />
+              🧢 教练
+            </label>
+            <div style="display:flex; gap:5px;">
+              <button class="btn btn-sm" style="padding:2px 7px; font-size:11px; border-color:#f59e0b; color:#fde68a;" onclick="saveVerifyStudentAsClubCoach(${s.id})" title="存为常驻教练，以后导卡自动识别">存常驻</button>
+              <button class="btn btn-sm" style="padding:2px 7px; font-size:11px; color:#fca5a5;" onclick="deleteVerifyNoiseStudent(${s.id}, '${escapeHtml(s.name)}')" title="删除该人物">删除</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function quickUpdateVerifyStudent(studentId, patch) {
+  try {
+    await api(`/api/students/${studentId}`, "PUT", patch);
+    await loadSession(state.sessionId, true);
+    renderRoleVerifyGrid();
+  } catch (err) {
+    showToast("更新角色失败: " + err.message);
+  }
+}
+
+async function saveVerifyStudentAsClubCoach(studentId) {
+  try {
+    const res = await api(`/api/club-coaches/from-student/${studentId}`, "POST");
+    await loadSession(state.sessionId, true);
+    await renderClubCoachesStrip();
+    renderRoleVerifyGrid();
+    showToast(`已将 [${res.coach.name}] 存入门店常驻教练库！`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function deleteVerifyNoiseStudent(studentId, name) {
+  if (!confirm(`确定删除角色「${name}」（比如海面路人或误检）吗？`)) return;
+  try {
+    await api(`/api/students/${studentId}`, "DELETE");
+    await loadSession(state.sessionId, true);
+    renderRoleVerifyGrid();
+    showToast(`已移除角色 [${name}]`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function confirmRolesAndClassify() {
+  _pendingClusterCanCancel = false;
+  closeModal("roleVerifyModal");
+  await runAutoClassify();
+}
+
+
+// ==================== 摄影师端左侧 · 门店常驻教练库弹窗 ====================
+
+async function openClubCoachesModal() {
+  try {
+    const res = await api("/api/club-coaches");
+    const coaches = res.coaches || [];
+    const badge = document.getElementById("cntClubCoaches");
+    if (badge) badge.textContent = coaches.length ? `${coaches.length}人` : "管理";
+
+    const addRow = document.getElementById("addCoachFromSessionRow");
+    const syncBtn = document.getElementById("btnSyncCoachesToSession");
+    const sel = document.getElementById("pickSessionCoachSelect");
+    if (state.sessionId && state.students.length > 0 && addRow && sel) {
+      addRow.style.display = "flex";
+      if (syncBtn) syncBtn.style.display = coaches.length > 0 ? "inline-flex" : "none";
+      sel.innerHTML = state.students
+        .map((s) => `<option value="${s.id}">${escapeHtml(s.name)}${s.is_staff ? " (已标教练)" : ""}</option>`)
+        .join("");
+    } else {
+      if (addRow) addRow.style.display = "none";
+      if (syncBtn) syncBtn.style.display = "none";
+    }
+
+    const listEl = document.getElementById("clubCoachesModalList");
+    if (listEl) {
+      if (!coaches.length) {
+        listEl.innerHTML = `<div style="text-align:center; padding:22px 12px; color:#94a3b8; font-size:12.5px;">暂未保存常驻教练。<br/>导入照片识别出人物后，可在此处或「角色核对台」一键将教练加入常驻库。</div>`;
+      } else {
+        listEl.innerHTML = coaches
+          .map(
+            (c) => `
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 10px; background:var(--bg-app); border:1px solid var(--border); border-radius:8px;">
+              <div style="display:flex; align-items:center; gap:10px;">
+                ${c.avatar_url ? `<img src="${escapeHtml(c.avatar_url)}" style="width:40px; height:40px; border-radius:7px; object-fit:cover;" />` : `<div style="width:40px; height:40px; border-radius:7px; background:#1e293b; display:flex; align-items:center; justify-content:center;">🧢</div>`}
+                <div>
+                  <div style="font-weight:700; font-size:13px;">${escapeHtml(c.name)}</div>
+                  <div style="font-size:11px; color:#94a3b8;">人脸特征 ×${c.face_count} · 导新卡自动识别</div>
+                </div>
+              </div>
+              <button class="btn btn-sm" style="color:#fca5a5;" onclick="removeCoachInModal(${c.id})">移除</button>
+            </div>`
+          )
+          .join("");
+      }
+    }
+    openModal("clubCoachesModal");
+  } catch (err) {
+    showToast("读取常驻教练库失败: " + err.message);
+  }
+}
+
+async function addSelectedSessionStudentToCoaches() {
+  const sid = Number(document.getElementById("pickSessionCoachSelect")?.value || 0);
+  if (!sid) return;
+  try {
+    const res = await api(`/api/club-coaches/from-student/${sid}`, "POST");
+    await loadSession(state.sessionId, true);
+    await openClubCoachesModal();
+    showToast(`已将 [${res.coach.name}] 存入门店常驻教练库！`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function removeCoachInModal(coachId) {
+  try {
+    await api(`/api/club-coaches/${coachId}`, "DELETE");
+    await openClubCoachesModal();
+    showToast("已从常驻教练库移除");
+  } catch (err) {
+    showToast(err.message);
+  }
 }

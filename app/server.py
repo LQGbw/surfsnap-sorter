@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -23,7 +24,10 @@ from app.ai_engine import (
     auto_cluster_unknown_faces,
     bind_anchor_photo_to_student,
     check_models_ready,
+    ensure_profile_models,
+    get_models_overview,
     learn_reference_image_bytes_for_student,
+    save_model_config,
 )
 from app.auth_service import (
     admin_generate_cdkeys,
@@ -56,17 +60,24 @@ from app.cloud_ai import (
 )
 from app.database import (
     append_student_embeddings,
+    clear_student_auto_learned_refs,
+    delete_club_coach,
     get_conn,
     get_undo_info,
+    import_club_coaches_into_session,
     init_db,
+    list_club_coaches,
+    list_student_references,
+    remove_student_reference,
     restore_last_undo,
+    save_student_to_club_coaches,
     save_undo_snapshot,
     upsert_photo_tag,
 )
 from app.exporter import detect_baidu_netdisk_dirs, export_session_packages
 from app.paths import AVATARS_DIR, STATIC_DIR, THUMBS_DIR, ensure_runtime_dirs
 from app.scenes import get_scene_profile, infer_is_staff_by_name, list_scene_profiles
-from app.sd_scanner import list_camera_drives, regroup_bursts, scan_folder_into_session
+from app.sd_scanner import HEIF_SUPPORTED, list_camera_drives, regroup_bursts, scan_folder_into_session
 
 ensure_runtime_dirs()
 init_db()
@@ -224,6 +235,19 @@ class ClassifyRequest(BaseModel):
 class ClusterRequest(BaseModel):
     default_class_id: int | None = None
     max_new_students: int = 25
+    auto_classify_after: bool = False  # 默认仅建档并停下来供人工精细校验角色，确认后再分拣
+
+
+class ModelConfigUpdateRequest(BaseModel):
+    profile_id: str
+    use_hw_accel: bool = True
+    enable_osnet_reid: bool | None = None
+    reset_session_cache: bool = True
+    session_id: int | None = None
+
+
+class ModelDownloadRequest(BaseModel):
+    profile_id: str = "pro_accurate"
 
 
 class BatchAssignRequest(BaseModel):
@@ -236,7 +260,7 @@ class BatchAssignRequest(BaseModel):
 
 class ExportRequest(BaseModel):
     target_root: str = ""
-    format_mode: str = "jpg_preferred"
+    format_mode: str = "both"
     create_zip: bool = False
     include_unassigned: bool = False
     include_unconfirmed: bool = True
@@ -277,6 +301,14 @@ def serve_admin_page() -> FileResponse:
     return FileResponse(str(admin_file))
 
 
+@app.get("/console")
+def serve_console_page() -> FileResponse:
+    console_file = STATIC_DIR / "console.html"
+    if not console_file.exists():
+        raise HTTPException(status_code=404, detail="统一总后台页面未找到")
+    return FileResponse(str(console_file))
+
+
 @app.get("/api/system/info")
 def api_system_info() -> dict[str, Any]:
     init_auth_sandbox_tables()
@@ -286,9 +318,13 @@ def api_system_info() -> dict[str, Any]:
             for r in conn.execute("SELECT * FROM sessions ORDER BY id DESC LIMIT 30").fetchall()
         ]
     return {
+        "platform": sys.platform,
+        "heif_supported": HEIF_SUPPORTED,
         "camera_drives": list_camera_drives(),
         "baidu_dirs": detect_baidu_netdisk_dirs(),
         "models": check_models_ready(),
+        "models_overview": get_models_overview(),
+        "club_coaches": list_club_coaches(),
         "cloud_configured": bool(get_public_cloud_config().get("has_key")),
         "auth": get_client_auth_status(force_online=False),
         "scenes": list_scene_profiles(),
@@ -299,10 +335,60 @@ def api_system_info() -> dict[str, Any]:
     }
 
 
+@app.get("/api/models/config")
+def api_get_model_config() -> dict[str, Any]:
+    return get_models_overview()
+
+
+@app.put("/api/models/config")
+def api_update_model_config(req: ModelConfigUpdateRequest) -> dict[str, Any]:
+    try:
+        overview = save_model_config(
+            req.profile_id,
+            use_hw_accel=req.use_hw_accel,
+            enable_osnet_reid=req.enable_osnet_reid,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if req.reset_session_cache:
+        with get_conn() as conn:
+            if req.session_id:
+                conn.execute("UPDATE photos SET ai_processed = 0 WHERE session_id = ?", (req.session_id,))
+            else:
+                conn.execute("UPDATE photos SET ai_processed = 0")
+    return overview
+
+
+@app.post("/api/models/download")
+def api_download_profile_models(req: ModelDownloadRequest) -> dict[str, str]:
+    def task(progress_cb: Any) -> dict[str, Any]:
+        ensure_profile_models(req.profile_id, progress_cb=progress_cb)
+        return get_models_overview()
+
+    jid = create_bg_job("model_download", f"下载离线 AI 模型 ({req.profile_id})", task)
+    return {"job_id": jid}
+
+
 @app.post("/api/system/pick-folder")
 def api_pick_folder(req: FolderActionRequest) -> dict[str, str]:
-    """调用 Windows 原生目录选择对话框，方便摄影师直接点选 SD 卡或百度网盘文件夹。"""
+    """跨平台调用系统原生目录选择对话框（macOS 用 Finder AppleScript，Windows 用 tkinter/PowerShell）。"""
     chosen = ""
+    if sys.platform == "darwin":
+        safe_title = (req.title or "选择文件夹").replace('"', '\\"')
+        script = f'POSIX path of (choose folder with prompt "{safe_title}")'
+        try:
+            out = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if out.returncode == 0:
+                chosen = (out.stdout or "").strip()
+        except Exception:
+            chosen = ""
+        return {"path": str(Path(chosen).resolve()) if chosen else ""}
+
     try:
         import tkinter as tk
         from tkinter import filedialog
@@ -339,6 +425,10 @@ def api_open_folder(req: FolderActionRequest) -> dict[str, bool]:
         raise HTTPException(status_code=404, detail="目录不存在")
     if os.name == "nt":
         os.startfile(req.path)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", req.path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        subprocess.Popen(["xdg-open", req.path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return {"ok": True}
 
 
@@ -361,7 +451,7 @@ def api_start_scan(req: ScanRequest) -> dict[str, str]:
         raise HTTPException(status_code=400, detail=f"找不到指定目录：{src}")
 
     def task(progress_cb: Any) -> dict[str, Any]:
-        return scan_folder_into_session(
+        res = scan_folder_into_session(
             source_dir=src,
             session_name=req.session_name.strip(),
             date_filter=req.date_filter.strip(),
@@ -370,6 +460,10 @@ def api_start_scan(req: ScanRequest) -> dict[str, str]:
             min_target_photos=req.min_target_photos,
             progress_cb=progress_cb,
         )
+        # 新批次建好后，自动载入俱乐部常驻教练档案 (is_staff=1)，防止教练被聚类误认为新学员
+        coaches_added = import_club_coaches_into_session(int(res["session_id"]))
+        res["club_coaches_imported"] = coaches_added
+        return res
 
     jid = create_bg_job("scan", "扫描相机卡与生成连拍预览", task)
     return {"job_id": jid}
@@ -498,6 +592,7 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
                 "face_proto_count": f_cnt,
                 "cloth_proto_count": c_cnt,
                 "board_proto_count": b_cnt + (1 if b_col in BOARD_COLOR_PRESETS else 0),
+                "references": list_student_references(sid),
                 "photo_count": p_cnt,
                 "review_count": review_by_student.get(sid, 0),
             }
@@ -515,7 +610,7 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
             review_total_cnt += 1
         has_jpg = bool(p["jpg_path"])
         has_raw = bool(p["raw_path"])
-        fmt_badge = "RAW+JPG" if (has_jpg and has_raw) else ("ARW/RAW" if has_raw else "JPG")
+        fmt_badge = "RAW+JPG" if (has_jpg and has_raw) else ("RAW" if has_raw else "JPG")
         photos_out.append(
             {
                 "id": pid,
@@ -784,6 +879,63 @@ async def api_upload_student_reference(student_id: int, file: UploadFile = File(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.get("/api/students/{student_id}/references")
+def api_list_student_references(student_id: int) -> dict[str, Any]:
+    return {"student_id": student_id, "references": list_student_references(student_id)}
+
+
+@app.delete("/api/students/{student_id}/references/{ref_id}")
+def api_delete_student_reference(student_id: int, ref_id: str) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT session_id, name FROM students WHERE id = ?", (student_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="角色不存在")
+    save_undo_snapshot(int(row["session_id"]), f"剔除 {row['name']} 的一条参考特征")
+    try:
+        stats = remove_student_reference(student_id, ref_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"ok": True, **stats, "references": list_student_references(student_id)}
+
+
+@app.post("/api/students/{student_id}/clear-auto-learned")
+def api_clear_student_auto_learned(student_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT session_id, name FROM students WHERE id = ?", (student_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="角色不存在")
+    save_undo_snapshot(int(row["session_id"]), f"清理 {row['name']} 自动学习特征")
+    stats = clear_student_auto_learned_refs(student_id)
+    return {"ok": True, **stats, "references": list_student_references(student_id)}
+
+
+@app.get("/api/club-coaches")
+def api_list_club_coaches() -> dict[str, Any]:
+    return {"coaches": list_club_coaches()}
+
+
+@app.post("/api/club-coaches/from-student/{student_id}")
+def api_save_student_as_club_coach(student_id: int) -> dict[str, Any]:
+    try:
+        coach = save_student_to_club_coaches(student_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return {"ok": True, "coach": coach}
+
+
+@app.delete("/api/club-coaches/{coach_id}")
+def api_delete_club_coach(coach_id: int) -> dict[str, bool]:
+    delete_club_coach(coach_id)
+    return {"ok": True}
+
+
+@app.post("/api/sessions/{session_id}/import-club-coaches")
+def api_import_club_coaches(session_id: int) -> dict[str, Any]:
+    save_undo_snapshot(session_id, "导入俱乐部常驻教练")
+    added = import_club_coaches_into_session(session_id)
+    return {"ok": True, "added": added}
+
+
 @app.delete("/api/students/{student_id}")
 def api_delete_student(student_id: int) -> dict[str, bool]:
     with get_conn() as conn:
@@ -960,15 +1112,18 @@ def api_bind_anchor(session_id: int, req: BindAnchorRequest) -> dict[str, Any]:
     if not student_id:
         if not req.new_student_name.strip():
             raise HTTPException(status_code=400, detail="请选择现有学员或输入新学员姓名")
+        new_name_clean = req.new_student_name.strip()
+        is_staff_val = infer_is_staff_by_name(new_name_clean)
         with get_conn() as conn:
             cur = conn.execute(
-                "INSERT INTO students (session_id, class_id, name, note, board_color, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO students (session_id, class_id, name, note, board_color, is_staff, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     req.class_id,
-                    req.new_student_name.strip(),
+                    new_name_clean,
                     "",
                     req.board_color.strip(),
+                    is_staff_val,
                     time.time(),
                 ),
             )
@@ -1017,7 +1172,8 @@ def api_auto_cluster(session_id: int, req: ClusterRequest) -> dict[str, str]:
             max_new_students=req.max_new_students,
             progress_cb=progress_cb,
         )
-        if cluster_res.get("created_students", 0) > 0:
+        cluster_res["needs_role_review"] = bool(cluster_res.get("created_students", 0) > 0 and not req.auto_classify_after)
+        if req.auto_classify_after and cluster_res.get("created_students", 0) > 0:
             classify_res = auto_classify_session(
                 session_id=session_id,
                 fast_burst_mode=True,
@@ -1028,7 +1184,8 @@ def api_auto_cluster(session_id: int, req: ClusterRequest) -> dict[str, str]:
             cluster_res["classify"] = classify_res
         return cluster_res
 
-    jid = create_bg_job("cluster", "自动发现全部人物并按连拍归类", task)
+    title = "自动发现全部人物（完成后进入角色核对台）" if not req.auto_classify_after else "自动发现全部人物并按连拍归类"
+    jid = create_bg_job("cluster", title, task)
     return {"job_id": jid}
 
 

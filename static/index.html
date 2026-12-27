@@ -4,49 +4,48 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>冲浪课程智能人像分片助手</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227l" />
 </head>
 <body>
-  <!-- 顶部主操作栏 -->
-  <header class="topbar">
+  <!-- 全局顶部栏（品牌 + 账号/语言） -->
+  <header class="global-bar">
     <div class="brand">
       <span class="brand-logo" id="brandSceneIcon">🏄‍♂️</span>
       <span class="brand-title" data-i18n="brand_title">冲浪课程智能分片助手</span>
-      <span class="brand-sub" data-i18n="brand_sub">SurfSnap Sorter · 无显卡极速版</span>
+      <span class="brand-sub" data-i18n="brand_sub">SurfSnap Sorter</span>
     </div>
 
-    <div class="top-controls">
-      <div class="session-bar">
-        <select id="sessionSelect" class="select" style="min-width: 210px;">
-          <option value="" data-i18n="dyn_no_session_opt">-- 请先导入相机卡或照片目录 --</option>
-        </select>
-        <button class="btn btn-primary" onclick="openScanModal()" data-i18n="btn_import">📂 导入照片</button>
-      </div>
-
-      <span class="top-divider"></span>
-
-      <div class="top-actions">
-        <button id="btnAutoCluster" class="btn btn-purple" onclick="runAutoCluster()" disabled title="忘记拍岸边点名照？一键自动聚类认出所有面孔" data-i18n="btn_cluster">
-          ✨ 自动发现人物
-        </button>
-        <button id="btnAutoClassify" class="btn btn-primary" onclick="runAutoClassify()" disabled title="本地离线极速识别：融合人脸 + 连拍序列 + 冲浪板颜色 + 防晒服" data-i18n="btn_classify">
-          🚀 本地分拣
-        </button>
-        <button id="btnCloudAI" class="btn" style="border-color:#38bdf8; color:#38bdf8;" onclick="openCloudModal()" title="接入国内外通用视觉大模型 API" data-i18n="btn_cloud_ai">
-          ☁️ 云端AI
-        </button>
-        <button id="btnExport" class="btn btn-success" onclick="openExportModal()" disabled data-i18n="btn_export">
-          📦 导出照片
-        </button>
-        <button id="btnAuthAccount" class="btn" style="border-color:#f59e0b; color:#fcd34d;" onclick="openAuthModal()" title="微信公众号 / 邮箱验证码登录与会员兑换码充值">
-          👤 登录 / 激活
-        </button>
-        <button id="btnLangSwitch" class="btn" onclick="toggleAppLanguage()" title="切换中英文界面 / Switch Language (中文 / English)" data-i18n="btn_lang_toggle">
-          🌐 EN
-        </button>
-      </div>
+    <div class="global-actions">
+      <button id="btnAuthAccount" class="btn btn-sm" style="border-color:rgba(245,158,11,0.55); color:#fcd34d; background:rgba(245,158,11,0.08);" onclick="openAuthModal()" title="微信公众号 / 邮箱验证码登录与会员兑换码充值">
+        👤 登录 / 激活
+      </button>
+      <button id="btnLangSwitch" class="btn btn-sm" onclick="toggleAppLanguage()" title="切换中英文界面 / Switch Language (中文 / English)" data-i18n="btn_lang_toggle">
+        🌐 EN
+      </button>
     </div>
   </header>
+
+  <!-- 工作流操作栏（极简 3 步主线：导入 ➔ 分拣 ➔ 导出） -->
+  <div class="topbar workflow-bar">
+    <div class="session-bar">
+      <select id="sessionSelect" class="select" style="display:none; min-width: 190px; max-width: 240px;" title="切换已导入的历史拍摄批次">
+        <option value="" data-i18n="dyn_no_session_opt">暂无历史批次</option>
+      </select>
+      <button class="btn btn-primary" onclick="openScanModal()" data-i18n="btn_import">📂 导入照片</button>
+    </div>
+
+    <div class="top-actions">
+      <button id="btnAutoClassify" class="btn btn-primary" onclick="runAutoClassify()" disabled title="确认人物无误后，一键自动按学员分类整卡照片" data-i18n="btn_classify">
+        🚀 本地分拣
+      </button>
+      <button id="btnExport" class="btn btn-success" onclick="openExportModal()" disabled data-i18n="btn_export">
+        📦 导出照片
+      </button>
+      <button id="btnCloudAI" class="btn btn-sm" style="color:#94a3b8; border-color:var(--border);" onclick="openCloudModal()" title="可选高级功能：接入视觉大模型 API 精修疑难照片" data-i18n="btn_cloud_ai">
+        ☁️ 云端AI
+      </button>
+    </div>
+  </div>
 
   <!-- 主工作区 -->
   <div class="workspace">
@@ -58,24 +57,41 @@
           <span id="cntAll" class="badge">0</span>
         </div>
         <div id="navReview" class="nav-item" onclick="setFilter('review')">
-          <span data-i18n="nav_review">⚠️ 待核对 (板色+防晒服/侧脸)</span>
+          <span style="display:inline-flex; align-items:center; gap:5px;">
+            <span data-i18n="nav_review">⚠️ 待核对</span>
+            <span class="help-tip" onclick="event.stopPropagation();" data-tip="由冲浪板色、防晒服或侧脸推测归类的照片，建议浏览确认">!</span>
+          </span>
           <span id="cntReview" class="badge badge-warn">0</span>
         </div>
         <div id="navUnassigned" class="nav-item" onclick="setFilter('unassigned')"
              ondragover="onAllowDrop(event)" ondragleave="onDragLeave(event)" ondrop="onDropToUnassigned(event)">
-          <span data-i18n="nav_unassigned">❓ 未归类照片 (可拖入移除)</span>
+          <span style="display:inline-flex; align-items:center; gap:5px;">
+            <span data-i18n="nav_unassigned">❓ 未归类</span>
+            <span class="help-tip" onclick="event.stopPropagation();" data-tip="未匹配到人物的照片；将已归类照片拖到此处可移除归属">!</span>
+          </span>
           <span id="cntUnassigned" class="badge">0</span>
         </div>
-        <div id="navQuotaAlert" class="nav-item" onclick="openQuotaWarningModal()" title="检查每位学员当前出片张数是否达标">
-          <span data-i18n="nav_quota">📉 少片补拍预警</span>
+        <div id="navQuotaAlert" class="nav-item" onclick="openQuotaWarningModal()">
+          <span style="display:inline-flex; align-items:center; gap:5px;">
+            <span>📉 少片预警 <small id="quotaThresholdBadge" style="color:#38bdf8; font-weight:600;">(&lt;15张)</small></span>
+            <span class="help-tip" onclick="event.stopPropagation();" data-tip="点击修改单人达标张数并查看补拍名单（教练自动免预警）">!</span>
+          </span>
           <span id="cntLowPhoto" class="badge" data-i18n="badge_all_met">全部达标</span>
+        </div>
+        <div id="navClubCoaches" class="nav-item" onclick="openClubCoachesModal()">
+          <span style="display:inline-flex; align-items:center; gap:5px;">
+            <span>🧢 常驻教练库</span>
+            <span class="help-tip" onclick="event.stopPropagation();" data-tip="存入本店固定教练后，每次导新卡自动识别并隔离教练">!</span>
+          </span>
+          <span id="cntClubCoaches" class="badge">管理</span>
         </div>
       </div>
 
       <div class="sidebar-header">
         <span data-i18n="sidebar_roster_title">课堂与学员</span>
-        <div style="display:flex; gap:4px;">
-          <button class="btn btn-sm btn-purple" onclick="openVisualMergeModal()" data-i18n="btn_merge_dup">🔀 合并同人</button>
+        <div style="display:flex; gap:4px; flex-wrap:wrap;">
+          <button id="btnAutoCluster" class="btn btn-sm btn-purple" onclick="runAutoCluster()" disabled title="重新扫描发现人物并打开角色核对台">✨ 认人</button>
+          <button class="btn btn-sm" onclick="openVisualMergeModal()" title="合并重复识别的同人角色">🔀 合并</button>
           <button class="btn btn-sm" onclick="openClassModal()" data-i18n="btn_add_class">+ 课堂</button>
           <button class="btn btn-sm" onclick="openStudentModal()" data-i18n="btn_add_student">+ 学员</button>
         </div>
@@ -91,7 +107,6 @@
       <div class="toolbar">
         <div class="toolbar-left">
           <span id="currentViewTitle" style="font-weight:700; font-size:14px;">全部照片</span>
-          <select id="toolbarSceneSelect" class="select" style="padding:4px 8px; font-size:12px;" onchange="onToolbarSceneChange()"></select>
           <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--text-muted); cursor:pointer;">
             <input type="checkbox" id="chkGroupBurst" checked onchange="renderGallery()" />
             <span data-i18n="chk_group_burst">按连拍组显示</span>
@@ -102,22 +117,43 @@
         </div>
 
         <div class="toolbar-right">
-          <div style="display:flex; align-items:center; gap:5px; font-size:12px; color:var(--text-muted);">
-            <span data-i18n="lbl_burst_gap">连拍间隔(秒):</span>
-            <input id="inputBurstGap" type="number" step="0.5" min="0.5" max="15" value="2.5" class="input" style="width:64px; padding:4px 6px;" />
-            <button class="btn btn-sm" onclick="applyRegroupBursts()" data-i18n="btn_regroup">重新分组</button>
-          </div>
           <button id="btnConfirmViewReview" class="btn btn-sm btn-warning" style="display:none;" onclick="confirmCurrentReview()" data-i18n="btn_confirm_review">
             ✅ 一键确认当前待核对照片
           </button>
+          <details class="toolbar-more-menu">
+            <summary class="btn btn-sm" style="list-style:none; cursor:pointer;">⚙️ 连拍与场景</summary>
+            <div class="toolbar-more-popover">
+              <div class="form-group">
+                <label style="font-size:11.5px; color:var(--text-muted);">拍摄场景模式：</label>
+                <select id="toolbarSceneSelect" class="select" style="padding:4px 8px; font-size:12px;" onchange="onToolbarSceneChange()"></select>
+              </div>
+              <div class="form-group">
+                <label style="font-size:11.5px; color:var(--text-muted);" data-i18n="lbl_burst_gap">连拍间隔(秒):</label>
+                <div style="display:flex; gap:6px;">
+                  <input id="inputBurstGap" type="number" step="0.5" min="0.5" max="15" value="2.5" class="input" style="width:72px; padding:4px 6px;" />
+                  <button class="btn btn-sm" onclick="applyRegroupBursts()" data-i18n="btn_regroup">重新分组</button>
+                </div>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <!-- 自动分拣完成后的“采用 / 一键取消回退”确认条 -->
+      <div id="classifyConfirmBar" style="display:none; align-items:center; justify-content:space-between; gap:10px; padding:8px 14px; background:rgba(16,185,129,0.14); border-bottom:1px solid rgba(16,185,129,0.4); font-size:12.5px;">
+        <span id="classifyConfirmText" style="color:#d1fae5; font-weight:600;">✨ 本次自动分人已完成</span>
+        <div style="display:flex; gap:8px; flex-shrink:0;">
+          <button class="btn btn-sm" style="border-color:#fca5a5; color:#fca5a5;" onclick="cancelLastClassifyRun()">↩️ 取消本次分人</button>
+          <button class="btn btn-sm btn-success" onclick="dismissClassifyConfirmBar()">✅ 采用本次结果</button>
         </div>
       </div>
 
       <!-- 批量选中操作条 -->
       <div id="batchBar" class="batch-bar" style="display:none;">
-        <div style="display:flex; align-items:center; gap:10px;">
+        <div style="display:flex; align-items:center; gap:8px;">
           <strong id="selCountText">已选 0 张</strong>
-          <span style="font-size:12px; color:var(--text-muted);" data-i18n="batch_drag_hint">直接拖动照片到左侧学员即可归类（按住 Alt 拖可存为合照）</span>
+          <span style="font-size:12px; color:var(--text-muted);" data-i18n="batch_drag_hint">拖到左侧人物即可归类</span>
+          <span class="help-tip tip-down" data-tip="按住 Alt / Option 键拖动可追加为多人合照">!</span>
         </div>
         <div style="display:flex; align-items:center; gap:8px;">
           <button class="btn btn-sm btn-primary" onclick="openQuickPickerForSelection(event)" data-i18n="btn_pick_student">👤 选择归属学员 ▾</button>
@@ -129,27 +165,27 @@
       <!-- 照片展示滚动区 -->
       <div id="galleryContainer" class="gallery-scroll">
         <div class="empty-guide">
-          <div style="font-size:40px; margin-bottom:10px;">📷 🏄‍♀️ 📦</div>
-          <h2 style="font-size:19px; margin-bottom:8px;" data-i18n="empty_welcome">欢迎使用冲浪课程智能分片助手</h2>
+          <div style="font-size:38px; margin-bottom:8px;">🏄‍♂️</div>
+          <h2 style="font-size:20px; margin-bottom:6px;" data-i18n="empty_welcome">3 步完成整卡照片自动分人</h2>
           <p style="font-size:13px; color:var(--text-muted);" data-i18n="empty_sub">
-            专为海边冲浪多教练同时授课跟拍设计 · 直读索尼 SD 卡 ARW/JPG · 纯 CPU 无显卡极速识别
+            支持索尼、佳能、尼康、富士等主流相机存储卡与本地照片文件夹，离线快速分类
           </p>
-          <div class="steps-cards">
+          <div class="steps-cards" style="grid-template-columns: repeat(3, minmax(190px, 1fr)); max-width: 740px;">
             <div class="step-card">
-              <h4 data-i18n="empty_s1_t">① 插卡极速读取</h4>
-              <p data-i18n="empty_s1_p">自动识别相机存储卡 DCIM，抽取内嵌缩略图并按毫秒级时间切分冲浪连拍序列。</p>
+              <h4 data-i18n="empty_s1_t">① 选择照片并自动认人</h4>
+              <p data-i18n="empty_s1_p">选择相机卡或文件夹后自动发现本场人物，并在核对台标好教练与学员。</p>
             </div>
             <div class="step-card">
-              <h4 data-i18n="empty_s2_t">② 岸边合照点选建档</h4>
-              <p data-i18n="empty_s2_p">点开开课合照直接框选人头建课堂与学员；没拍点名照也能一键自动聚类认人。</p>
+              <h4 data-i18n="empty_s2_t">② 一键自动分类</h4>
+              <p data-i18n="empty_s2_p">确认人物后自动归类整卡照片，少数待核对照片直接拖拽微调。</p>
             </div>
             <div class="step-card">
-              <h4 data-i18n="empty_s3_t">③ 冲浪板色+防晒服打包</h4>
-              <p data-i18n="empty_s3_p">人脸、连拍传播、冲浪板颜色+防晒服联合识别，同款黑湿衣也能按板色分清，直出百度网盘。</p>
+              <h4 data-i18n="empty_s3_t">③ 按文件夹导出</h4>
+              <p data-i18n="empty_s3_p">按“教练课堂 / 学员姓名”原样整理好，直接同步网盘发给学员。</p>
             </div>
           </div>
-          <button class="btn btn-primary" style="padding:10px 22px; font-size:14px;" onclick="openScanModal()" data-i18n="empty_cta">
-            📂 立即选择相机 SD 卡或照片目录
+          <button class="btn btn-primary" style="padding:10px 24px; font-size:14px;" onclick="openScanModal()" data-i18n="empty_cta">
+            📂 选择相机卡或照片文件夹开始
           </button>
         </div>
       </div>
@@ -160,45 +196,51 @@
   <div id="scanModal" class="modal-mask">
     <div class="modal-card">
       <div class="modal-header">
-        <span data-i18n="scan_modal_title">📂 导入相机存储卡 / 照片文件夹</span>
+        <span data-i18n="scan_modal_title">📂 导入照片</span>
         <button class="icon-btn" onclick="closeModal('scanModal')">✕</button>
       </div>
       <div class="modal-body">
         <div class="form-group">
-          <label data-i18n="scan_detected_drives">检测到的相机存储卡 / DCIM 目录（点击快速填入）：</label>
+          <label data-i18n="scan_detected_drives">检测到的存储卡 / 快捷目录：</label>
           <div id="cameraDrivesList" class="drive-chips"></div>
         </div>
         <div class="form-group">
-          <label data-i18n="scan_source_lbl">照片源目录（支持索尼 DCIM/100MSDCF 或任意含 JPG / ARW 的文件夹）：</label>
+          <label style="display:inline-flex; align-items:center; gap:5px;">
+            <span data-i18n="scan_source_lbl">照片源目录</span>
+            <span class="help-tip tip-down" data-tip="支持索尼、佳能、尼康、富士等各品牌相机 RAW、JPG、HEIC 文件夹">!</span>
+          </label>
           <div class="form-row">
-            <input id="scanSourceDir" class="input" style="flex:1;" data-i18n-ph="scan_source_ph" placeholder="例如 E:\DCIM\100MSDCF 或 D:\今日冲浪原片" />
+            <input id="scanSourceDir" class="input" style="flex:1;" data-i18n-ph="scan_source_ph" placeholder="选择相机 DCIM 目录或本地照片文件夹" />
             <button class="btn" onclick="pickNativeFolder('scanSourceDir', 'Select Folder')" data-i18n="btn_browse">浏览...</button>
           </div>
         </div>
-        <div class="form-row">
-          <div class="form-group" style="flex:1;">
-            <label data-i18n="scan_scene_lbl">拍摄场景模式（自动匹配器械检测与识别策略）：</label>
-            <select id="scanSceneSelect" class="select" onchange="onScanSceneChange()"></select>
-          </div>
-          <div class="form-group" style="width:155px;">
-            <label data-i18n="scan_target_lbl">单人防漏拍达标线(张)：</label>
-            <input id="scanTargetPhotos" type="number" min="1" max="300" value="15" class="input" />
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="form-group" style="flex:1;">
-            <label data-i18n="scan_date_lbl">按拍摄日期筛选（留空导入全部，填日期可跳过卡内旧照）：</label>
-            <input id="scanDateFilter" type="date" class="input" />
-          </div>
-          <div class="form-group" style="width:155px;">
-            <label data-i18n="scan_gap_lbl">高速连拍间隔 (秒)：</label>
-            <input id="scanBurstGap" type="number" step="0.5" min="0.5" max="15" value="2.5" class="input" />
-          </div>
-        </div>
         <div class="form-group">
-          <label data-i18n="scan_name_lbl">批次备注名称（可选）：</label>
-          <input id="scanSessionName" class="input" data-i18n-ph="scan_name_ph" placeholder="例如：上午场冲浪课跟拍" />
+          <label style="display:inline-flex; align-items:center; gap:5px;">
+            <span data-i18n="scan_date_lbl">按拍摄日期筛选</span>
+            <span class="help-tip" data-tip="可选：留空导入全部照片；选日期可只导当天照片、跳过卡内旧照">!</span>
+          </label>
+          <input id="scanDateFilter" type="date" class="input" style="max-width:220px;" />
         </div>
+        <input id="scanTargetPhotos" type="hidden" value="15" />
+        <details class="adv-collapse">
+          <summary>▸ 高级设置</summary>
+          <div class="adv-collapse-body">
+            <div class="form-row">
+              <div class="form-group" style="flex:1;">
+                <label data-i18n="scan_scene_lbl">拍摄场景模式：</label>
+                <select id="scanSceneSelect" class="select" onchange="onScanSceneChange()"></select>
+              </div>
+              <div class="form-group" style="width:140px;">
+                <label data-i18n="scan_gap_lbl">连拍间隔 (秒)：</label>
+                <input id="scanBurstGap" type="number" step="0.5" min="0.5" max="15" value="2.5" class="input" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label data-i18n="scan_name_lbl">批次备注名称（可选）：</label>
+              <input id="scanSessionName" class="input" data-i18n-ph="scan_name_ph" placeholder="例如：上午场冲浪课跟拍" />
+            </div>
+          </div>
+        </details>
       </div>
       <div class="modal-footer">
         <button class="btn" onclick="closeModal('scanModal')" data-i18n="btn_cancel">取消</button>
@@ -254,29 +296,36 @@
           <input id="studentNameInput" class="input" placeholder="例如：张三 / 小美(粉衣)" />
         </div>
         <div class="form-group">
-          <label>初始冲浪板主色（可选；若中途换板，AI 会按拍摄时间段自动追踪新板或按衣着豁免）：</label>
+          <label style="display:inline-flex; align-items:center; gap:5px;">
+            <span>冲浪板主色</span>
+            <span class="help-tip" data-tip="可选；若中途换板，AI 会按拍摄时间段自动追踪新板或按衣着豁免">!</span>
+          </label>
           <select id="studentBoardColorSelect" class="select"></select>
         </div>
         <div class="form-group">
-          <label>衣着或其他备注（可选）：</label>
-          <input id="studentNoteInput" class="input" placeholder="例如：俱乐部黑防晒服 / 戴白帽" />
+          <label>备注：</label>
+          <input id="studentNoteInput" class="input" placeholder="可选，如：黑防晒服 / 戴白帽" />
         </div>
         <label style="display:flex; align-items:center; gap:7px; font-size:12.5px; color:#cbd5e1; cursor:pointer; background:rgba(148,163,184,0.1); padding:8px 10px; border-radius:7px;">
           <input type="checkbox" id="studentIsStaffChk" />
-          🧢 这是教练 / 工作人员（与学员同框照自动归学员，导出时默认不单独建教练包）
+          <span>🧢 标记为教练</span>
+          <span class="help-tip" onclick="event.preventDefault(); event.stopPropagation();" data-tip="与学员同框照自动归学员，不计入少片预警，导出默认不单独建教练包">!</span>
         </label>
         <div class="form-group" style="background:rgba(14,165,233,0.08); border:1px dashed rgba(56,189,248,0.45); padding:10px 12px; border-radius:8px;">
-          <label style="color:#7dd3fc; font-weight:700;">📸 提供参考定妆照（强烈推荐：可传学员微信报名自拍 / 岸边正脸 / 全身照，支持多选）：</label>
+          <label style="color:#7dd3fc; font-weight:700; display:inline-flex; align-items:center; gap:6px;">
+            <span>📸 上传参考照</span>
+            <span class="help-tip" data-tip="支持多选：可传微信报名自拍、岸边正脸或全身穿搭照，识别更准">!</span>
+          </label>
           <input id="studentRefFilesInput" type="file" accept="image/*" multiple class="input" style="padding:6px;" />
-          <div id="studentProtoSummary" style="font-size:11.5px; color:var(--text-muted); margin-top:4px;">
-            定义好本场全部角色并上传参考图后，直接点击顶部「🚀 本地分拣」，AI 将严格按你定义的角色名单精准归类！
-          </div>
         </div>
         <div id="mergeStudentSection" class="form-group" style="display:none; border-top:1px solid var(--border); padding-top:10px;">
-          <label>与另一位重复人物合并（把当前人物的照片和特征并入目标学员）：</label>
+          <label style="display:inline-flex; align-items:center; gap:5px;">
+            <span>合并到已有角色</span>
+            <span class="help-tip" data-tip="将当前角色的全部照片与特征并入所选目标角色">!</span>
+          </label>
           <div class="form-row">
             <select id="mergeTargetSelect" class="select" style="flex:1;"></select>
-            <button class="btn btn-warning" onclick="submitMergeStudent()">合并过去</button>
+            <button class="btn btn-warning" onclick="submitMergeStudent()">合并</button>
           </div>
         </div>
       </div>
@@ -321,20 +370,26 @@
             </div>
 
             <div class="form-group">
-              <label>方式 A：直接新建学员并绑定此人（岸边点名照 / 海里冲浪照均可）</label>
+              <label style="display:inline-flex; align-items:center; gap:5px;">
+                <span>新建人物并绑定</span>
+                <span class="help-tip tip-left" data-tip="岸边点名照或海里冲浪照均可直接采集人脸、板色与衣着特征">!</span>
+              </label>
               <select id="anchorNewClassSelect" class="select"></select>
-              <select id="anchorBoardColorSelect" class="select" title="可选：若岸边合照没拿冲浪板，可顺手选一下该学员用的板子颜色"></select>
+              <select id="anchorBoardColorSelect" class="select"></select>
               <div class="form-row">
-                <input id="anchorNewStudentName" class="input" style="flex:1;" placeholder="输入新学员姓名，回车即建" onkeydown="if(event.key==='Enter') bindToNewStudent()" />
+                <input id="anchorNewStudentName" class="input" style="flex:1;" placeholder="输入姓名，回车即建" onkeydown="if(event.key==='Enter') bindToNewStudent()" />
                 <button class="btn btn-primary" onclick="bindToNewStudent()">新建并绑定</button>
               </div>
             </div>
 
             <div class="form-group" style="border-top:1px solid var(--border); padding-top:10px;">
-              <label>方式 B：补充绑定给已有学员（增加侧脸/湿衣样本，识别更准）</label>
+              <label style="display:inline-flex; align-items:center; gap:5px;">
+                <span>补充绑定给已有人物</span>
+                <span class="help-tip tip-left" data-tip="为已有角色补充侧脸或湿衣样本，提升后续识别准确率">!</span>
+              </label>
               <div class="form-row">
                 <select id="anchorExistingStudentSelect" class="select" style="flex:1;"></select>
-                <button class="btn btn-success" onclick="bindToExistingStudent()">绑定到此人</button>
+                <button class="btn btn-success" onclick="bindToExistingStudent()">绑定</button>
               </div>
             </div>
 
@@ -357,57 +412,65 @@
   <div id="exportModal" class="modal-mask">
     <div class="modal-card">
       <div class="modal-header">
-        <span data-i18n="export_modal_title">📦 按教练课堂与学员打包导出（支持百度网盘 / Google Drive / Dropbox）</span>
+        <span data-i18n="export_modal_title">📦 导出照片</span>
         <button class="icon-btn" onclick="closeModal('exportModal')">✕</button>
       </div>
       <div class="modal-body">
         <div class="form-group">
-          <label data-i18n="export_cloud_dirs_lbl">检测到的本机网盘同步空间（百度网盘 / Google Drive / Dropbox / OneDrive）：</label>
+          <label data-i18n="export_cloud_dirs_lbl">本机网盘同步目录：</label>
           <div id="baiduDirsList" class="drive-chips"></div>
         </div>
         <div class="form-group">
-          <label data-i18n="export_root_lbl">导出目标根目录：</label>
+          <label data-i18n="export_root_lbl">导出目标目录：</label>
           <div class="form-row">
-            <input id="exportTargetDir" class="input" style="flex:1;" data-i18n-ph="export_root_ph" placeholder="选择网盘同步文件夹或本地硬盘目录" />
+            <input id="exportTargetDir" class="input" style="flex:1;" data-i18n-ph="export_root_ph" placeholder="选择网盘同步目录或本地文件夹" />
             <button class="btn" onclick="pickNativeFolder('exportTargetDir', 'Select Export Folder')" data-i18n="btn_browse">浏览...</button>
           </div>
         </div>
         <div class="form-row">
           <div class="form-group" style="flex:1;">
-            <label data-i18n="export_fmt_lbl">相机原片输出格式策略：</label>
+            <label data-i18n="export_fmt_lbl">导出文件格式：</label>
             <select id="exportFormatMode" class="select">
-              <option value="jpg_preferred" data-i18n="export_fmt_jpg">网盘发学员推荐：导出 JPG（若仅拍了 ARW 纯 RAW 自动转高清 JPG）</option>
-              <option value="both" data-i18n="export_fmt_both">全套原片留底：同时拷贝 JPG + ARW (RAW)</option>
-              <option value="raw_only" data-i18n="export_fmt_raw">后期修图模式：仅拷贝 ARW (RAW) 原片</option>
+              <option value="both" selected data-i18n="export_fmt_both">原样拷贝（默认：卡里是什么文件就导出什么）</option>
+              <option value="jpg_preferred" data-i18n="export_fmt_jpg">按需转 JPG（纯 RAW 自动转高清 JPG）</option>
+              <option value="raw_only" data-i18n="export_fmt_raw">仅导出 RAW 原片</option>
             </select>
           </div>
         </div>
-        <div class="form-group">
-          <label data-i18n="export_resize_lbl">网盘上传提速与手机秒看优化（可选）：</label>
-          <select id="exportResizePx" class="select">
-            <option value="0" data-i18n="export_resize_0">保持原图完整分辨率（不缩放）</option>
-            <option value="3000" data-i18n="export_resize_3000">长边限制 3000px 高清（体积缩小约 70%，手机/平板极清晰，网盘上传飞快）</option>
-            <option value="2048" data-i18n="export_resize_2048">长边限制 2048px 轻享版（适合微信/网盘快速预览）</option>
-          </select>
-        </div>
-        <div style="display:flex; flex-direction:column; gap:8px; font-size:13px;">
-          <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
-            <input type="checkbox" id="chkExportIncludeReview" checked />
-            <span data-i18n="export_chk_review">包含“待核对(背影/衣着推测)”的照片（建议勾选，避免漏发精彩冲浪背影）</span>
-          </label>
-          <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
-            <input type="checkbox" id="chkExportStaffFolders" />
-            <span data-i18n="export_chk_staff">单独为“教练 / 工作人员”角色也生成导出文件夹（默认不勾：教练与学员同框照已自动发给对应学员）</span>
-          </label>
-          <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
-            <input type="checkbox" id="chkExportZip" />
-            <span data-i18n="export_chk_zip">同时为每位学员额外生成独立 .zip 压缩包</span>
-          </label>
-          <label style="display:flex; align-items:center; gap:7px; cursor:pointer;">
-            <input type="checkbox" id="chkExportUnassigned" />
-            <span data-i18n="export_chk_unassigned">将未归类照片单独导出到 00_未归类照片 文件夹以便人工复查</span>
-          </label>
-        </div>
+        <details class="adv-collapse">
+          <summary>▸ 更多导出选项</summary>
+          <div class="adv-collapse-body">
+            <div class="form-group">
+              <label data-i18n="export_resize_lbl">图片尺寸限制：</label>
+              <select id="exportResizePx" class="select">
+                <option value="0" data-i18n="export_resize_0">保持原图完整分辨率</option>
+                <option value="3000" data-i18n="export_resize_3000">长边限制 3000px 高清（上传更快）</option>
+                <option value="2048" data-i18n="export_resize_2048">长边限制 2048px 轻享版</option>
+              </select>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:8px; font-size:12.5px;">
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" id="chkExportIncludeReview" checked />
+                <span data-i18n="export_chk_review">包含待核对照片</span>
+                <span class="help-tip" onclick="event.preventDefault(); event.stopPropagation();" data-tip="建议勾选，避免漏发靠板色/防晒服找回的精彩冲浪背影照">!</span>
+              </label>
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" id="chkExportStaffFolders" />
+                <span data-i18n="export_chk_staff">单独生成教练文件夹</span>
+                <span class="help-tip" onclick="event.preventDefault(); event.stopPropagation();" data-tip="默认不勾：教练与学员的同框推板照已自动保留在对应学员文件夹中">!</span>
+              </label>
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" id="chkExportZip" />
+                <span data-i18n="export_chk_zip">同时生成个人 .zip 压缩包</span>
+              </label>
+              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                <input type="checkbox" id="chkExportUnassigned" />
+                <span data-i18n="export_chk_unassigned">导出未归类照片</span>
+                <span class="help-tip" onclick="event.preventDefault(); event.stopPropagation();" data-tip="单独导出到 00_未归类照片 文件夹以便人工复查">!</span>
+              </label>
+            </div>
+          </div>
+        </details>
         <div id="exportResultBox" style="display:none; background:rgba(16,185,129,0.14); border:1px solid var(--success); padding:12px; border-radius:8px; font-size:12px; line-height:1.6;">
         </div>
       </div>
@@ -442,7 +505,7 @@
   <div id="avatarZoomModal" class="modal-mask">
     <div class="modal-card modal-wide" style="max-width:880px;">
       <div class="modal-header">
-        <span id="zoomModalTitle">🔍 学员样貌高清放大与分班调整</span>
+        <span id="zoomModalTitle">🔍 人物详情</span>
         <button class="icon-btn" onclick="closeModal('avatarZoomModal')">✕</button>
       </div>
       <div class="modal-body">
@@ -450,7 +513,7 @@
           <div class="zoom-main-photo">
             <img id="zoomFullPhotoImg" class="big-ref" src="" alt="学员高清代表照" />
             <div style="width:100%;">
-              <div style="font-size:11px; color:var(--text-muted); margin-bottom:4px;">该学员名下照片抽样（点击切换大图核对是否都是同一人）：</div>
+              <div style="font-size:11px; color:var(--text-muted); margin-bottom:4px;">照片抽样（点击切换大图）：</div>
               <div id="zoomSamplesStrip" class="zoom-samples-strip"></div>
             </div>
           </div>
@@ -458,30 +521,48 @@
             <img id="zoomBigAvatarImg" class="big-avatar-preview" src="" alt="头像放大" />
             <input type="hidden" id="zoomStudentId" />
             <div class="form-group">
-              <label>学员姓名：</label>
+              <label>姓名：</label>
               <input id="zoomNameInput" class="input" />
             </div>
             <div class="form-group">
-              <label>手动选择所属教练课堂组别：</label>
+              <label>所属课堂：</label>
               <select id="zoomClassSelect" class="select"></select>
             </div>
             <div class="form-group">
-              <label>初始装备/冲浪板主色（可选）：</label>
+              <label>冲浪板主色：</label>
               <select id="zoomBoardSelect" class="select"></select>
             </div>
-            <label style="display:flex; align-items:center; gap:6px; font-size:12px; color:#cbd5e1; cursor:pointer;">
+            <label style="display:flex; align-items:center; gap:6px; font-size:12.5px; color:#cbd5e1; cursor:pointer;">
               <input type="checkbox" id="zoomIsStaffChk" />
-              🧢 标记为教练 / 老师 / 领队（不计入少片漏拍预警）
+              <span>🧢 标记为教练</span>
+              <span class="help-tip tip-left" onclick="event.preventDefault(); event.stopPropagation();" data-tip="与学员同框照自动归学员，不计入少片预警，导出默认不单独建教练包">!</span>
             </label>
             <button class="btn btn-primary" style="width:100%; justify-content:center;" onclick="saveZoomStudentEdit()">
-              💾 保存姓名与组别修改
+              💾 保存修改
+            </button>
+            <button class="btn" style="width:100%; justify-content:center; border-color:#f59e0b; color:#fde68a; gap:6px;" onclick="saveZoomStudentAsClubCoach()">
+              <span>🧢 存入常驻教练库</span>
+              <span class="help-tip tip-left" onclick="event.stopPropagation();" data-tip="存入后，以后每次导入新相机卡都会自动识别并隔离该教练">!</span>
             </button>
             <input id="zoomRefFileInput" type="file" accept="image/*" multiple style="display:none;" onchange="uploadRefFromZoom(this)" />
-            <button class="btn" style="width:100%; justify-content:center; border-color:#38bdf8; color:#7dd3fc;" onclick="document.getElementById('zoomRefFileInput').click()">
-              📸 补充上传TA的参考照（正脸/全身穿搭）
+            <button class="btn" style="width:100%; justify-content:center; border-color:#38bdf8; color:#7dd3fc; gap:6px;" onclick="document.getElementById('zoomRefFileInput').click()">
+              <span>📸 补充参考照</span>
+              <span class="help-tip tip-left" onclick="event.stopPropagation();" data-tip="上传正脸自拍或全身穿搭照，提升识别准确率">!</span>
             </button>
+            <div style="background:var(--bg-app); border:1px solid var(--border); border-radius:7px; padding:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                <span style="font-size:11.5px; color:#94a3b8; font-weight:600; display:inline-flex; align-items:center; gap:4px;">
+                  <span>参考图</span>
+                  <span class="help-tip tip-left" data-tip="点击缩略图右上角 × 可剔除错误的参考特征">!</span>
+                </span>
+                <button class="btn btn-sm" style="padding:2px 6px; font-size:11px; gap:4px;" onclick="clearZoomAutoLearnedRefs()">
+                  <span>🧹 清理自动学习</span>
+                </button>
+              </div>
+              <div id="zoomRefAnchorsStrip" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+            </div>
             <button class="btn btn-purple" style="width:100%; justify-content:center;" onclick="jumpToMergeFromZoom()">
-              🔀 发现另一个角色也是TA？去勾选合并
+              🔀 合并重复角色
             </button>
             <button class="btn" style="width:100%; justify-content:center;" onclick="filterToZoomStudent()">
               📷 查看TA的全部照片
@@ -496,12 +577,12 @@
   <div id="visualMergeModal" class="modal-mask">
     <div class="modal-card modal-wide" style="max-width:920px;">
       <div class="modal-header">
-        <span>🔀 手动合并重复识别的同人角色（支持同时勾选 2 个或多个角色合并为 1 人）</span>
+        <span>🔀 合并重复角色</span>
         <button class="icon-btn" onclick="closeModal('visualMergeModal')">✕</button>
       </div>
       <div class="modal-body">
         <div style="font-size:12px; color:#38bdf8;">
-          💡 操作提示：点击下方卡片勾选所有<strong>其实是同一个人</strong>的角色（点卡片左上角 <code>🔍大图</code> 可看全身原图确认），然后在底部设定合并后的名字与课堂组别即可。
+          💡 勾选属于同一个人的卡片（点左上角 <code>🔍大图</code> 可核对原图），在底部输入合并后的姓名即可。
         </div>
         <div id="visualMergeGrid" class="merge-grid"></div>
         <div class="form-row" style="background:var(--bg-app); padding:12px; border-radius:8px; border:1px solid var(--border); flex-wrap:wrap;">
@@ -528,27 +609,26 @@
     </div>
   </div>
 
-  <!-- 弹窗 9：通用国内外第三方云端视觉大模型设置与增强识别 -->
+  <!-- 弹窗 9：云端视觉大模型设置与增强识别 -->
   <div id="cloudModal" class="modal-mask">
-    <div class="modal-card" style="max-width:620px;">
+    <div class="modal-card" style="max-width:600px;">
       <div class="modal-header">
-        <span>☁️ 通用第三方视觉大模型 API 设置与增强识别（国内外通用）</span>
+        <span style="display:inline-flex; align-items:center; gap:6px;">
+          <span>☁️ 云端 AI 精修</span>
+          <span class="help-tip tip-down" data-tip="仅上传约 250KB 缩略拼图（不传原片），辅助识别麻花辫、帽子、板面图案与疑难背影">!</span>
+        </span>
         <button class="icon-btn" onclick="closeModal('cloudModal')">✕</button>
       </div>
       <div class="modal-body">
-        <div style="background:rgba(14,165,233,0.12); border:1px solid rgba(56,189,248,0.35); padding:10px 12px; border-radius:8px; font-size:12px; line-height:1.55; color:#cbd5e1;">
-          💡 <strong>省流极速混合引擎</strong>：程序自动将本场人物档案与待测缩略图合成轻量对照拼图（<strong>不上传大体积原图/ARW</strong>，每次请求仅约 250KB 即可同时分析 4 组连拍），精准识别麻花辫/帽子/板面图案/大侧脸与多人同框。
-        </div>
-
         <div class="form-row">
           <div class="form-group" style="flex:1;">
-            <label>选择国内外服务商预设（自动填充接口地址与推荐模型）：</label>
+            <label>服务商预设：</label>
             <select id="cloudProviderSelect" class="select" onchange="onCloudProviderChange()"></select>
           </div>
           <div class="form-group" style="width:175px;">
-            <label>接口协议格式：</label>
+            <label>接口协议：</label>
             <select id="cloudProtocolSelect" class="select">
-              <option value="openai_compat">OpenAI 兼容通用协议</option>
+              <option value="openai_compat">OpenAI 兼容协议</option>
               <option value="gemini_native">Google Gemini 原生</option>
               <option value="anthropic_native">Anthropic Claude 原生</option>
             </select>
@@ -556,18 +636,21 @@
         </div>
 
         <div class="form-group">
-          <label>接口 Base URL（国内直连或第三方中转站地址均可自定义）：</label>
+          <label>接口地址 (Base URL)：</label>
           <input id="cloudBaseUrlInput" class="input" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" />
         </div>
 
         <div class="form-row">
           <div class="form-group" style="flex:1;">
-            <label>API Key（仅加密掩码保存在本机 data 目录，不会上传 GitHub）：</label>
+            <label style="display:inline-flex; align-items:center; gap:5px;">
+              <span>API Key</span>
+              <span class="help-tip" data-tip="密钥仅保存在本机 data 目录，不会上传到代码仓库">!</span>
+            </label>
             <input id="cloudApiKeyInput" type="password" class="input" placeholder="填写平台 API Key..." />
           </div>
           <div class="form-group" style="width:220px;">
-            <label>视觉模型名称 (Model ID)：</label>
-            <input id="cloudModelInput" class="input" placeholder="例如 qwen-vl-max / gpt-4o-mini" />
+            <label>模型名称：</label>
+            <input id="cloudModelInput" class="input" placeholder="例如 qwen-vl-max" />
           </div>
         </div>
 
@@ -575,20 +658,26 @@
 
         <div class="form-row">
           <div class="form-group" style="flex:1;">
-            <label>网络代理 Proxy（国内平台留空；国内直调 OpenAI/Gemini/Claude 官方可填）：</label>
-            <input id="cloudProxyInput" class="input" placeholder="可选，例如 http://127.0.0.1:7890" />
+            <label style="display:inline-flex; align-items:center; gap:5px;">
+              <span>网络代理 (可选)</span>
+              <span class="help-tip" data-tip="国内平台留空；国内直连 Gemini / OpenAI / Claude 官方接口时可填本地代理地址">!</span>
+            </label>
+            <input id="cloudProxyInput" class="input" placeholder="例如 http://127.0.0.1:7890" />
           </div>
           <div class="form-group" style="width:120px;">
-            <label>并发线程数：</label>
+            <label>并发数：</label>
             <input id="cloudConcurrencyInput" type="number" min="1" max="6" value="2" class="input" />
           </div>
         </div>
 
         <div style="border-top:1px solid var(--border); padding-top:12px;" class="form-group">
-          <label>云端增强识别范围：</label>
+          <label style="display:inline-flex; align-items:center; gap:5px;">
+            <span>识别范围</span>
+            <span class="help-tip" data-tip="仅精修疑难照片只处理未归类与待核对连拍，速度快且节省 85% 以上费用">!</span>
+          </label>
           <select id="cloudScopeSelect" class="select">
-            <option value="uncertain_only">⚡ 仅精修疑难照片（推荐：只识别“未归类”与“待核对”连拍，极快且省 85% 流量费用）</option>
-            <option value="all_auto">🔍 全卡深度识别（对全卡所有非人工锁定的连拍组重新用云端大模型校验）</option>
+            <option value="uncertain_only">⚡ 仅精修疑难照片（未归类 + 待核对）</option>
+            <option value="all_auto">🔍 全卡重新识别</option>
           </select>
         </div>
 
@@ -743,7 +832,10 @@
           <!-- 已绑定设备列表 -->
           <div style="background:var(--bg-app); border:1px solid var(--border); border-radius:10px; padding:11px 14px; display:flex; flex-direction:column; gap:7px;">
             <div style="font-size:12px; font-weight:700; color:var(--text-muted); display:flex; justify-content:space-between;">
-              <span data-i18n="auth_devices_title">💻 已绑定电脑设备（支持海边断网离线导出 7 天）</span>
+              <span style="display:inline-flex; align-items:center; gap:5px;">
+                <span data-i18n="auth_devices_title">💻 已绑定设备</span>
+                <span class="help-tip" data-tip="激活后支持海边无网环境离线导出 7 天">!</span>
+              </span>
               <span id="authDeviceCountText">0 / 2</span>
             </div>
             <div id="authDevicesList" style="display:flex; flex-direction:column; gap:6px;"></div>
@@ -753,7 +845,103 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js"></script>
-  <script src="/static/app.js"></script>
+  <!-- 弹窗 12：本地离线 AI 模型选型与硬件加速 -->
+  <div id="modelModal" class="modal-mask">
+    <div class="modal-card" style="max-width:640px;">
+      <div class="modal-header">
+        <span>🧠 本地离线 AI 模型选型与硬件加速 (跨平台 Mac / Windows)</span>
+        <button class="icon-btn" onclick="closeModal('modelModal')">✕</button>
+      </div>
+      <div class="modal-body" style="gap:12px;">
+        <div id="modelHwStatusBanner" style="background:var(--bg-app); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:12px; color:#cbd5e1;"></div>
+        <div id="modelProfilesList" style="display:flex; flex-direction:column; gap:10px;"></div>
+        <div id="osnetReidPanel" style="background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.35); padding:10px 12px; border-radius:8px; display:flex; flex-direction:column; gap:7px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; cursor:pointer; color:#e0f2fe;">
+              <input type="checkbox" id="chkEnableOsnetReid" />
+              👕 开启 OSNet 深度人体 Re-ID 增强（强抗同款黑湿衣 & 背影/湿发光照变化）
+            </label>
+            <span id="osnetReadyBadge" class="badge"></span>
+          </div>
+          <div style="font-size:11.5px; color:#94a3b8; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span>仅 ~1.5 MB · MIT 协议免费可商用 · 编码体型/发型/防晒服款式/泳裤纹理</span>
+            <button id="btnDownloadOsnet" class="btn btn-sm btn-primary" style="display:none;" onclick="downloadModelProfileNow('osnet_reid')">⬇️ 下载 OSNet (~1.5 MB)</button>
+          </div>
+        </div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer; background:rgba(16,185,129,0.08); border:1px solid rgba(16,185,129,0.3); padding:10px 12px; border-radius:8px;">
+          <input type="checkbox" id="chkModelHwAccel" checked />
+          <span>⚡ 启用硬件加速（Mac 自动调用 Apple Silicon CoreML 神经网络引擎，Windows 支持 DirectML / CUDA，失败自动无缝回退 CPU）</span>
+        </label>
+        <div style="font-size:11.5px; color:var(--text-muted); line-height:1.5;">
+          💡 提示：切换模型档位后（128维 ↔ 512维），会自动重置当前批次的照片特征缓存，重新点击「✨ 自动发现人物」或「🚀 本地分拣」即可按新模型生效。
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('modelModal')">关闭</button>
+        <button class="btn btn-primary" onclick="saveSelectedModelProfile()">💾 应用所选模型档位</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 13：极简人物核对弹窗 -->
+  <div id="roleVerifyModal" class="modal-mask">
+    <div class="modal-card modal-wide" style="max-width:960px;">
+      <div class="modal-header">
+        <span>核对人物</span>
+        <button class="icon-btn" onclick="closeModal('roleVerifyModal')">✕</button>
+      </div>
+      <div class="modal-body" style="gap:10px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; background:rgba(139,92,246,0.1); border:1px solid rgba(167,139,250,0.35); border-radius:8px; padding:8px 12px; font-size:12.5px;">
+          <span>💡 点头像可放大看原图；标好教练、删掉路人后点「开始分拣」</span>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-sm btn-purple" onclick="openVisualMergeModal();">合并同人</button>
+            <button class="btn btn-sm" style="border-color:#f59e0b; color:#fde68a;" onclick="importClubCoachesNow()">载入常驻教练</button>
+          </div>
+        </div>
+
+        <!-- 俱乐部常驻教练库快览条 -->
+        <div id="clubCoachesStrip" style="display:none; background:var(--bg-app); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:12px;"></div>
+
+        <!-- 角色卡片列表 -->
+        <div id="roleVerifyGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:10px; max-height:54vh; overflow-y:auto;"></div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between;">
+        <div style="display:flex; gap:8px;">
+          <button id="btnCancelClusterRun" class="btn" style="display:none; border-color:#fca5a5; color:#fca5a5;" onclick="cancelLastClusterRun()">↩️ 取消本次认人</button>
+          <button class="btn" onclick="closeModal('roleVerifyModal')">稍后</button>
+        </div>
+        <button class="btn btn-success" style="font-weight:700; padding:8px 20px;" onclick="confirmRolesAndClassify()">
+          🚀 开始分拣
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 14：摄影师端 · 门店常驻教练库管理 -->
+  <div id="clubCoachesModal" class="modal-mask">
+    <div class="modal-card" style="max-width:520px;">
+      <div class="modal-header">
+        <span style="display:inline-flex; align-items:center; gap:6px;">
+          <span>🧢 常驻教练库</span>
+          <span class="help-tip tip-down" data-tip="存入固定教练后，每次导新卡自动认出教练：与学员同框照归给学员，且不会把教练误当成新学员">!</span>
+        </span>
+        <button class="icon-btn" onclick="closeModal('clubCoachesModal')">✕</button>
+      </div>
+      <div class="modal-body" style="gap:12px;">
+        <div id="addCoachFromSessionRow" class="form-row" style="display:none;">
+          <select id="pickSessionCoachSelect" class="select" style="flex:1;"></select>
+          <button class="btn btn-primary" onclick="addSelectedSessionStudentToCoaches()">+ 存入常驻教练库</button>
+        </div>
+        <div id="clubCoachesModalList" style="display:flex; flex-direction:column; gap:8px; max-height:46vh; overflow-y:auto;"></div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between;">
+        <button id="btnSyncCoachesToSession" class="btn" style="display:none;" onclick="importClubCoachesNow(); openClubCoachesModal();">📥 同步到当前批次</button>
+        <button class="btn" onclick="closeModal('clubCoachesModal')">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/i18n.js?v=20261227k"></script>
+  <script src="/static/app.js?v=20261227k"></script>
 </body>
 </html>

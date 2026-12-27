@@ -5,6 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>🧪 识别效果多轮评测实验室 - SurfSnap Benchmark Lab</title>
   <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    if (new URLSearchParams(location.search).get("embed") === "1") {
+      document.documentElement.classList.add("is-embed");
+    }
+  </script>
+  <style>.is-embed .topbar { display: none !important; }</style>
   <style>
     .bench-page {
       display: flex;

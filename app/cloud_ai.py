@@ -369,17 +369,31 @@ def test_cloud_connection(override_cfg: dict[str, Any] | None = None) -> dict[st
 
 
 def _load_cjk_font(size: int = 16) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    font_candidates: tuple[str, ...] = ()
     if os.name == "nt":
-        for font_path in (
+        font_candidates = (
             r"C:\Windows\Fonts\msyhbd.ttc",
             r"C:\Windows\Fonts\msyh.ttc",
             r"C:\Windows\Fonts\simhei.ttf",
-        ):
-            if os.path.exists(font_path):
-                try:
-                    return ImageFont.truetype(font_path, size=size)
-                except Exception:
-                    pass
+        )
+    elif os.uname().sysname == "Darwin" if hasattr(os, "uname") else False:
+        font_candidates = (
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+        )
+    else:
+        font_candidates = (
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        )
+    for font_path in font_candidates:
+        if os.path.exists(font_path):
+            try:
+                return ImageFont.truetype(font_path, size=size)
+            except Exception:
+                pass
     return ImageFont.load_default()
 
 

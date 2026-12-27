@@ -36,33 +36,53 @@ button, input, select {
   font-size: 13px;
 }
 
-/* 顶部导航栏 */
+/* 全局顶部栏（品牌 + 登录/语言） */
+.global-bar {
+  height: 38px;
+  background: #070c18;
+  border-bottom: 1px solid rgba(51, 65, 85, 0.7);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 14px;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.global-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 工作流操作栏 */
 .topbar {
-  height: 58px;
-  background: #0b1120;
+  min-height: 46px;
+  background: #0f172a;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 18px;
-  gap: 12px;
+  flex-wrap: wrap;
+  padding: 6px 14px;
+  gap: 8px 10px;
   flex-shrink: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .brand-logo {
-  font-size: 22px;
+  font-size: 20px;
 }
 
 .brand-title {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 700;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.2px;
   white-space: nowrap;
 }
 
@@ -70,7 +90,7 @@ button, input, select {
   font-size: 11px;
   color: var(--accent);
   background: rgba(14, 165, 233, 0.14);
-  padding: 2px 8px;
+  padding: 2px 7px;
   border-radius: 99px;
   white-space: nowrap;
 }
@@ -78,25 +98,27 @@ button, input, select {
 .top-controls {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .top-divider {
   width: 1px;
-  height: 22px;
+  height: 20px;
   background: var(--border);
 }
 
 .session-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
 
 .top-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 /* 通用按钮与表单 */
@@ -1219,4 +1241,126 @@ button, input, select {
   height: 115px;
   object-fit: cover;
   background: #000;
+}
+
+
+/* 极简折叠高级设置 & 二级工具栏弹出设置 */
+.adv-collapse {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.adv-collapse summary {
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  font-weight: 600;
+}
+
+.adv-collapse[open] summary {
+  color: #7dd3fc;
+  margin-bottom: 10px;
+}
+
+.adv-collapse-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.toolbar-more-menu {
+  position: relative;
+}
+
+.toolbar-more-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  width: 240px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+
+/* 弹窗层级栈：确保在角色核对/合并弹窗内点击头像放大或查看原图时永远浮在最顶层 */
+#roleVerifyModal { z-index: 1050; }
+#visualMergeModal { z-index: 1100; }
+#clubCoachesModal { z-index: 1120; }
+#avatarZoomModal { z-index: 1200; }
+#inspectModal { z-index: 1250; }
+#progressModal { z-index: 1500; }
+
+
+/* 小感叹号悬浮气泡注释 (.help-tip) */
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.2px solid rgba(148, 163, 184, 0.7);
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  flex-shrink: 0;
+}
+
+.help-tip:hover {
+  color: #f1f5f9;
+  border-color: #38bdf8;
+  z-index: 2200;
+}
+
+.help-tip::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: max-content;
+  max-width: 220px;
+  padding: 7px 10px;
+  background: #090d16;
+  border: 1px solid #475569;
+  border-radius: 7px;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.45;
+  text-align: left;
+  white-space: normal;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  z-index: 1600;
+}
+
+.help-tip.tip-left::after {
+  left: auto;
+  right: -6px;
+}
+
+.help-tip.tip-down::after {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.help-tip:hover::after {
+  opacity: 1;
+  transform: translateY(0);
 }

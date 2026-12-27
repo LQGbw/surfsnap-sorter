@@ -109,13 +109,35 @@ def detect_baidu_netdisk_dirs() -> list[dict[str, str]]:
     for letter in ("C", "D", "E"):
         add_candidate(f"{letter}:\\Dropbox", f"Dropbox ({letter}:)", f"Dropbox ({letter}:)", "global")
 
-    # 4. 海外/通用主流 3：OneDrive & iCloud Drive
+    # 4. 海外/通用主流 3：OneDrive & iCloud Drive (兼容 macOS CloudStorage 挂载路径)
     for env_od in ("OneDriveConsumer", "OneDrive", "OneDriveCommercial"):
         od_val = os.environ.get(env_od)
         if od_val:
             add_candidate(od_val, "OneDrive 云盘目录", "OneDrive Sync Folder", "global")
     add_candidate(user_home / "OneDrive", "OneDrive 云盘目录", "OneDrive Sync Folder", "global")
     add_candidate(user_home / "iCloudDrive", "iCloud Drive 目录", "iCloud Drive Folder", "global")
+
+    # macOS 专属云盘同步目录 (~/Library/CloudStorage/* 与 iCloud Mobile Documents)
+    cloud_storage_dir = user_home / "Library" / "CloudStorage"
+    if cloud_storage_dir.exists() and cloud_storage_dir.is_dir():
+        try:
+            for child in sorted(cloud_storage_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                cname = child.name
+                if cname.startswith("GoogleDrive"):
+                    my_drive = child / "My Drive"
+                    add_candidate(my_drive if my_drive.exists() else child, f"Google Drive ({cname})", f"Google Drive ({cname})", "global")
+                elif cname.startswith("OneDrive"):
+                    add_candidate(child, f"OneDrive ({cname})", f"OneDrive ({cname})", "global")
+                elif "Dropbox" in cname:
+                    add_candidate(child, "Dropbox 同步空间", "Dropbox Sync Folder", "global")
+                elif "Baidu" in cname or "百度" in cname:
+                    add_candidate(child, f"百度网盘 ({cname})", f"Baidu Netdisk ({cname})", "cn")
+        except Exception:
+            pass
+    icloud_mac = user_home / "Library" / "Mobile Documents" / "com~apple~CloudDocs"
+    add_candidate(icloud_mac, "iCloud Drive (macOS)", "iCloud Drive (macOS)", "global")
 
     # 5. 默认程序自带 exports 目录兜底
     ensure_runtime_dirs()
@@ -126,16 +148,15 @@ def detect_baidu_netdisk_dirs() -> list[dict[str, str]]:
 def _export_single_photo_to_folder(
     photo: dict[str, Any],
     dest_dir: Path,
-    format_mode: str = "jpg_preferred",
+    format_mode: str = "both",
     resize_max_px: int = 0,
 ) -> list[Path]:
     """
-    将单张照片导出到目标学员目录。
+    将单张照片分类拷贝到目标学员目录。
     format_mode:
-      - 'jpg_preferred': 优先导出 JPG；若相机只拍了 .ARW 纯 RAW，自动抽取全尺寸内嵌预览转存为高清 JPG 供学员手机直看
-      - 'both': 同时拷贝原尺寸 JPG + ARW (RAW)
-      - 'raw_only': 仅拷贝 ARW/RAW 原片（若无 RAW 则回退拷贝 JPG）
-    resize_max_px: 若 > 0（如 2560），对导出的 JPG 限制长边像素以大幅减小网盘上传体积。
+      - 'both' (默认推荐): 原样拷贝分类——卡里是什么文件就导出什么（JPG 拷 JPG，RAW 拷 RAW，RAW+JPG 一起拷并顺带 .xmp）
+      - 'jpg_preferred': 仅导出 JPG（若仅拍了纯 RAW 则按需转成高清 JPG 供手机直看）
+      - 'raw_only': 仅拷贝 RAW 原片（及同名 .xmp，无 RAW 时回退拷贝 JPG）
     """
     os.makedirs(dest_dir, exist_ok=True)
     written: list[Path] = []
@@ -158,7 +179,7 @@ def _export_single_photo_to_folder(
         written.append(dst_jpg)
 
     def convert_raw_to_jpg(src_raw: str, dst_jpg: Path) -> None:
-        # 优先零解码抽取 Sony ARW 内嵌高清 JPEG 预览
+        # 优先零解码抽取 RAW 内嵌高清 JPEG 预览
         jpg_bytes, _, orientation = _extract_tiff_preview_and_exif(src_raw)
         if jpg_bytes:
             with Image.open(io.BytesIO(jpg_bytes)) as im:
@@ -179,7 +200,7 @@ def _export_single_photo_to_folder(
                 im_t = Image.fromarray(rgb)
                 if resize_max_px and resize_max_px >= 800:
                     im_t.thumbnail((resize_max_px, resize_max_px), Image.Resampling.LANCZOS)
-                im_t.save(str(dst_jpg), "JPEG", quality=91)
+                im_t.save(str(dst_jpg), "JPEG", quality=92)
                 written.append(dst_jpg)
                 return
         except Exception:
@@ -189,6 +210,20 @@ def _export_single_photo_to_folder(
         if thumb_p.exists():
             shutil.copy2(thumb_p, dst_jpg)
             written.append(dst_jpg)
+
+    def copy_xmp_sidecar_if_exists(src_file: str, dst_file: Path) -> None:
+        """若 Lightroom / Camera Raw 在原片旁生成了同名 .xmp 调色伴侣文件，导出 RAW 时自动一并带走。"""
+        base_no_ext = os.path.splitext(src_file)[0]
+        for xmp_ext in (".xmp", ".XMP"):
+            xmp_src = base_no_ext + xmp_ext
+            if os.path.exists(xmp_src):
+                xmp_dst = dst_file.with_suffix(".xmp")
+                if not xmp_dst.exists():
+                    try:
+                        shutil.copy2(xmp_src, xmp_dst)
+                    except Exception:
+                        pass
+                break
 
     if format_mode == "jpg_preferred":
         if has_jpg:
@@ -208,6 +243,7 @@ def _export_single_photo_to_folder(
             ext = os.path.splitext(raw_src)[1] or ".ARW"
             dst = _unique_dest(dest_dir, stem, ext)
             shutil.copy2(raw_src, dst)
+            copy_xmp_sidecar_if_exists(raw_src, dst)
             written.append(dst)
 
     elif format_mode == "raw_only":
@@ -215,6 +251,7 @@ def _export_single_photo_to_folder(
             ext = os.path.splitext(raw_src)[1] or ".ARW"
             dst = _unique_dest(dest_dir, stem, ext)
             shutil.copy2(raw_src, dst)
+            copy_xmp_sidecar_if_exists(raw_src, dst)
             written.append(dst)
         elif has_jpg:
             ext = os.path.splitext(jpg_src)[1] or ".JPG"
@@ -240,7 +277,7 @@ def _unique_dest(dest_dir: Path, stem: str, ext: str) -> Path:
 def export_session_packages(
     session_id: int,
     target_root: str = "",
-    format_mode: str = "jpg_preferred",
+    format_mode: str = "both",
     create_zip: bool = False,
     include_unassigned: bool = False,
     include_unconfirmed: bool = True,

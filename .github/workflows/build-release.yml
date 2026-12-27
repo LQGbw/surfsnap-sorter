@@ -1,0 +1,53 @@
+name: Build Windows & macOS Releases
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Pre-download offline ONNX models for bundling
+        run: python -c "from app.ai_engine import ensure_profile_models; ensure_profile_models('pro_accurate'); ensure_profile_models('osnet_reid')"
+      - name: Build Windows portable EXE
+        run: pyinstaller --noconfirm surf_sorter.spec
+      - name: Zip artifact
+        shell: pwsh
+        run: Compress-Archive -Path "dist/冲浪课程智能分片助手" -DestinationPath "SurfSnapSorter-Windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SurfSnapSorter-Windows-x64
+          path: SurfSnapSorter-Windows-x64.zip
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Pre-download offline ONNX models for bundling
+        run: python -c "from app.ai_engine import ensure_profile_models; ensure_profile_models('pro_accurate'); ensure_profile_models('osnet_reid')"
+      - name: Build macOS .app bundle
+        run: pyinstaller --noconfirm surf_sorter_mac.spec
+      - name: Zip artifact
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/冲浪课程智能分片助手.app" "SurfSnapSorter-macOS-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SurfSnapSorter-macOS-arm64
+          path: SurfSnapSorter-macOS-arm64.zip

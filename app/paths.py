@@ -19,11 +19,37 @@ def get_bundle_dir() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def is_macos() -> bool:
+    return sys.platform == "darwin"
+
+
+def is_windows() -> bool:
+    return os.name == "nt"
+
+
+def ensure_macos_ssl_certs() -> None:
+    """macOS Python.org 安装包默认未链接系统根证书，自动挂载 /etc/ssl/cert.pem 防止下载模型/调用云端 API 报 SSL 错误。"""
+    if is_macos() and not os.environ.get("SSL_CERT_FILE"):
+        sys_ca = "/etc/ssl/cert.pem"
+        if os.path.exists(sys_ca):
+            os.environ["SSL_CERT_FILE"] = sys_ca
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", sys_ca)
+
+
 def get_app_root() -> Path:
-    """获取程序可写根目录（源码目录或 .exe 所在文件夹，方便便携式分发）。"""
+    """获取程序可写根目录：
+    - 源码模式：项目根目录；
+    - Windows 打包 .exe 模式：.exe 所在文件夹（方便便携式分发）；
+    - macOS 打包 .app 模式：~/Library/Application Support/SurfSnapSorter（避免 .app 包内只读/App Translocation 权限问题）。
+    """
     if is_frozen():
+        if is_macos():
+            return (Path.home() / "Library" / "Application Support" / "SurfSnapSorter").resolve()
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+ensure_macos_ssl_certs()
 
 
 APP_ROOT = get_app_root()

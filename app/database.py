@@ -72,6 +72,22 @@ def init_db() -> None:
                 face_embeddings_json TEXT NOT NULL DEFAULT '[]',
                 cloth_embeddings_json TEXT NOT NULL DEFAULT '[]',
                 board_embeddings_json TEXT NOT NULL DEFAULT '[]',
+                reid_embeddings_json TEXT NOT NULL DEFAULT '[]',
+                ref_items_json TEXT NOT NULL DEFAULT '[]',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS club_coaches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                note TEXT NOT NULL DEFAULT '',
+                board_color TEXT NOT NULL DEFAULT '',
+                avatar_path TEXT NOT NULL DEFAULT '',
+                face_embeddings_json TEXT NOT NULL DEFAULT '[]',
+                cloth_embeddings_json TEXT NOT NULL DEFAULT '[]',
+                board_embeddings_json TEXT NOT NULL DEFAULT '[]',
+                reid_embeddings_json TEXT NOT NULL DEFAULT '[]',
+                ref_items_json TEXT NOT NULL DEFAULT '[]',
                 created_at REAL NOT NULL
             );
 
@@ -94,7 +110,10 @@ def init_db() -> None:
                 faces_json TEXT NOT NULL DEFAULT '[]',
                 cloth_vec_json TEXT NOT NULL DEFAULT '[]',
                 board_vec_json TEXT NOT NULL DEFAULT '[]',
+                reid_vec_json TEXT NOT NULL DEFAULT '[]',
                 objects_json TEXT NOT NULL DEFAULT '[]',
+                has_exif_ts INTEGER NOT NULL DEFAULT 1,
+                media_type TEXT NOT NULL DEFAULT 'photo',
                 UNIQUE(session_id, folder_rel, stem)
             );
 
@@ -132,8 +151,13 @@ def init_db() -> None:
             "ALTER TABLE students ADD COLUMN board_color TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE students ADD COLUMN is_staff INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE students ADD COLUMN board_embeddings_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE students ADD COLUMN reid_embeddings_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE students ADD COLUMN ref_items_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE photos ADD COLUMN board_vec_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE photos ADD COLUMN reid_vec_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE photos ADD COLUMN objects_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE photos ADD COLUMN has_exif_ts INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE photos ADD COLUMN media_type TEXT NOT NULL DEFAULT 'photo'",
         ):
             try:
                 conn.execute(alter_sql)
@@ -156,13 +180,19 @@ def append_student_embeddings(
     face_vec: list[float] | None = None,
     cloth_vec: list[float] | None = None,
     board_vec: list[float] | None = None,
+    reid_vec: list[float] | None = None,
     avatar_rel: str | None = None,
     max_prototypes: int = 8,
+    ref_source: str = "manual",
+    ref_photo_id: int | None = None,
+    ref_thumb_url: str | None = None,
 ) -> None:
-    """为学员追加人脸原型向量、防晒服衣着向量与冲浪板/滑板外观向量（支持多角度多张样本融合）。"""
+    """为学员追加人脸原型向量、防晒服衣着向量、冲浪板外观向量与 OSNet 人体 Re-ID 向量，并记录可视化参考图清单以便人工逐条精细校正/剔除。"""
+    import uuid
+
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT face_embeddings_json, cloth_embeddings_json, board_embeddings_json, avatar_path FROM students WHERE id = ?",
+            "SELECT face_embeddings_json, cloth_embeddings_json, board_embeddings_json, reid_embeddings_json, ref_items_json, avatar_path FROM students WHERE id = ?",
             (student_id,),
         ).fetchone()
         if not row:
@@ -170,6 +200,8 @@ def append_student_embeddings(
         faces: list[list[float]] = json.loads(row["face_embeddings_json"] or "[]")
         cloths: list[list[float]] = json.loads(row["cloth_embeddings_json"] or "[]")
         boards: list[list[float]] = json.loads(row["board_embeddings_json"] or "[]")
+        reids: list[list[float]] = json.loads((row["reid_embeddings_json"] if "reid_embeddings_json" in row.keys() else "[]") or "[]")
+        refs: list[dict[str, Any]] = json.loads((row["ref_items_json"] if "ref_items_json" in row.keys() else "[]") or "[]")
         avatar = row["avatar_path"] or ""
 
         if face_vec:
@@ -184,20 +216,220 @@ def append_student_embeddings(
             boards.append(board_vec)
             if len(boards) > max_prototypes:
                 boards = boards[-max_prototypes:]
+        if reid_vec:
+            reids.append(reid_vec)
+            if len(reids) > max_prototypes:
+                reids = reids[-max_prototypes:]
         if avatar_rel and not avatar:
             avatar = avatar_rel
         elif avatar_rel and face_vec:
-            # 有清晰人脸头像时优先更新头像
             avatar = avatar_rel
+
+        if face_vec or cloth_vec or board_vec or reid_vec:
+            thumb_u = ref_thumb_url or (f"/avatars/{avatar_rel}" if avatar_rel else (f"/avatars/{avatar}" if avatar else ""))
+            refs.append(
+                {
+                    "id": uuid.uuid4().hex[:10],
+                    "source": ref_source,
+                    "photo_id": ref_photo_id,
+                    "thumb_url": thumb_u,
+                    "avatar_rel": avatar_rel or "",
+                    "has_face": bool(face_vec),
+                    "has_cloth": bool(cloth_vec),
+                    "has_board": bool(board_vec),
+                    "has_reid": bool(reid_vec),
+                    "face_vec": face_vec or [],
+                    "cloth_vec": cloth_vec or [],
+                    "board_vec": board_vec or [],
+                    "reid_vec": reid_vec or [],
+                    "created_at": time.time(),
+                }
+            )
+            if len(refs) > max_prototypes * 2:
+                # 优先保留人工/上传锚点，裁掉最老的 auto_learned
+                manual_refs = [r for r in refs if r.get("source") != "auto_learned"]
+                auto_refs = [r for r in refs if r.get("source") == "auto_learned"]
+                refs = manual_refs[-max_prototypes:] + auto_refs[-max_prototypes:]
 
         conn.execute(
             """
             UPDATE students
-            SET face_embeddings_json = ?, cloth_embeddings_json = ?, board_embeddings_json = ?, avatar_path = ?
+            SET face_embeddings_json = ?, cloth_embeddings_json = ?, board_embeddings_json = ?, reid_embeddings_json = ?, ref_items_json = ?, avatar_path = ?
             WHERE id = ?
             """,
-            (json.dumps(faces), json.dumps(cloths), json.dumps(boards), avatar, student_id),
+            (json.dumps(faces), json.dumps(cloths), json.dumps(boards), json.dumps(reids), json.dumps(refs), avatar, student_id),
         )
+
+
+def list_student_references(student_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT ref_items_json FROM students WHERE id = ?", (student_id,)).fetchone()
+    if not row:
+        return []
+    refs = json.loads((row["ref_items_json"] if "ref_items_json" in row.keys() else "[]") or "[]")
+    return [
+        {
+            "id": r.get("id", ""),
+            "source": r.get("source", "manual"),
+            "photo_id": r.get("photo_id"),
+            "thumb_url": r.get("thumb_url", ""),
+            "has_face": bool(r.get("has_face")),
+            "has_cloth": bool(r.get("has_cloth")),
+            "has_board": bool(r.get("has_board")),
+            "created_at": r.get("created_at", 0),
+        }
+        for r in refs
+    ]
+
+
+def _rebuild_embeddings_from_refs(conn: Any, student_id: int, refs: list[dict[str, Any]]) -> dict[str, Any]:
+    faces = [r["face_vec"] for r in refs if r.get("face_vec")][-8:]
+    cloths = [r["cloth_vec"] for r in refs if r.get("cloth_vec")][-8:]
+    boards = [r["board_vec"] for r in refs if r.get("board_vec")][-8:]
+    reids = [r["reid_vec"] for r in refs if r.get("reid_vec")][-8:]
+    new_avatar = ""
+    for r in reversed(refs):
+        if r.get("avatar_rel"):
+            new_avatar = r["avatar_rel"]
+            break
+    if new_avatar:
+        conn.execute(
+            """
+            UPDATE students
+            SET face_embeddings_json = ?, cloth_embeddings_json = ?, board_embeddings_json = ?, reid_embeddings_json = ?, ref_items_json = ?, avatar_path = ?
+            WHERE id = ?
+            """,
+            (json.dumps(faces), json.dumps(cloths), json.dumps(boards), json.dumps(reids), json.dumps(refs), new_avatar, student_id),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE students
+            SET face_embeddings_json = ?, cloth_embeddings_json = ?, board_embeddings_json = ?, reid_embeddings_json = ?, ref_items_json = ?
+            WHERE id = ?
+            """,
+            (json.dumps(faces), json.dumps(cloths), json.dumps(boards), json.dumps(reids), json.dumps(refs), student_id),
+        )
+    return {"face_count": len(faces), "cloth_count": len(cloths), "board_count": len(boards), "reid_count": len(reids), "ref_count": len(refs)}
+
+
+def remove_student_reference(student_id: int, ref_id: str) -> dict[str, Any]:
+    """剔除某张选歪/被污染的参考图，并从剩余干净参考图重算特征池。"""
+    with get_conn() as conn:
+        row = conn.execute("SELECT ref_items_json FROM students WHERE id = ?", (student_id,)).fetchone()
+        if not row:
+            raise ValueError("角色不存在")
+        refs = json.loads((row["ref_items_json"] if "ref_items_json" in row.keys() else "[]") or "[]")
+        kept = [r for r in refs if r.get("id") != ref_id]
+        return _rebuild_embeddings_from_refs(conn, student_id, kept)
+
+
+def clear_student_auto_learned_refs(student_id: int) -> dict[str, Any]:
+    """一键洗掉该角色在自动分类中偷学到的脏板色/脏衣着特征，仅保留人工确认的原始参考图。"""
+    with get_conn() as conn:
+        row = conn.execute("SELECT ref_items_json FROM students WHERE id = ?", (student_id,)).fetchone()
+        if not row:
+            raise ValueError("角色不存在")
+        refs = json.loads((row["ref_items_json"] if "ref_items_json" in row.keys() else "[]") or "[]")
+        kept = [r for r in refs if r.get("source") != "auto_learned"]
+        return _rebuild_embeddings_from_refs(conn, student_id, kept)
+
+
+def list_club_coaches() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM club_coaches ORDER BY id DESC").fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["face_count"] = len(json.loads(d.get("face_embeddings_json") or "[]"))
+        d["avatar_url"] = f"/avatars/{d['avatar_path']}" if d.get("avatar_path") else ""
+        out.append(d)
+    return out
+
+
+def save_student_to_club_coaches(student_id: int) -> dict[str, Any]:
+    """将当前批次中的某个教练角色永久存入「俱乐部常驻教练库」，以后每次导新卡自动识别并隔离教练。"""
+    with get_conn() as conn:
+        st = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
+        if not st:
+            raise ValueError("角色不存在")
+        # 同时确保当前批次里已标为教练
+        conn.execute("UPDATE students SET is_staff = 1 WHERE id = ?", (student_id,))
+        now = time.time()
+        conn.execute(
+            """
+            INSERT INTO club_coaches
+            (name, note, board_color, avatar_path, face_embeddings_json, cloth_embeddings_json, board_embeddings_json, ref_items_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                note = excluded.note,
+                board_color = excluded.board_color,
+                avatar_path = CASE WHEN excluded.avatar_path != '' THEN excluded.avatar_path ELSE club_coaches.avatar_path END,
+                face_embeddings_json = excluded.face_embeddings_json,
+                cloth_embeddings_json = excluded.cloth_embeddings_json,
+                board_embeddings_json = excluded.board_embeddings_json,
+                ref_items_json = excluded.ref_items_json
+            """,
+            (
+                st["name"],
+                st["note"] or "常驻教练",
+                st["board_color"] or "",
+                st["avatar_path"] or "",
+                st["face_embeddings_json"] or "[]",
+                st["cloth_embeddings_json"] or "[]",
+                st["board_embeddings_json"] or "[]",
+                (st["ref_items_json"] if "ref_items_json" in st.keys() else "[]") or "[]",
+                now,
+            ),
+        )
+        saved = conn.execute("SELECT * FROM club_coaches WHERE name = ?", (st["name"],)).fetchone()
+    d = dict(saved)
+    d["face_count"] = len(json.loads(d.get("face_embeddings_json") or "[]"))
+    d["avatar_url"] = f"/avatars/{d['avatar_path']}" if d.get("avatar_path") else ""
+    return d
+
+
+def delete_club_coach(coach_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM club_coaches WHERE id = ?", (coach_id,))
+
+
+def import_club_coaches_into_session(session_id: int) -> int:
+    """将俱乐部常驻教练库中的所有教练自动注入指定拍摄批次（is_staff=1），避免每次导卡被误聚成新学员。"""
+    with get_conn() as conn:
+        coaches = conn.execute("SELECT * FROM club_coaches ORDER BY id ASC").fetchall()
+        if not coaches:
+            return 0
+        existing_names = {
+            str(r["name"]).strip()
+            for r in conn.execute("SELECT name FROM students WHERE session_id = ?", (session_id,)).fetchall()
+        }
+        added = 0
+        now = time.time()
+        for c in coaches:
+            if str(c["name"]).strip() in existing_names:
+                continue
+            conn.execute(
+                """
+                INSERT INTO students
+                (session_id, class_id, name, note, board_color, is_staff, avatar_path, face_embeddings_json, cloth_embeddings_json, board_embeddings_json, ref_items_json, created_at)
+                VALUES (?, NULL, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    c["name"],
+                    c["note"] or "常驻教练(自动载入)",
+                    c["board_color"] or "",
+                    c["avatar_path"] or "",
+                    c["face_embeddings_json"] or "[]",
+                    c["cloth_embeddings_json"] or "[]",
+                    c["board_embeddings_json"] or "[]",
+                    c["ref_items_json"] or "[]",
+                    now,
+                ),
+            )
+            added += 1
+    return added
 
 
 def upsert_photo_tag(
@@ -349,8 +581,8 @@ def restore_last_undo(session_id: int) -> dict[str, Any]:
             conn.execute(
                 """
                 INSERT INTO students
-                (id, session_id, class_id, name, note, board_color, is_staff, avatar_path, face_embeddings_json, cloth_embeddings_json, board_embeddings_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, session_id, class_id, name, note, board_color, is_staff, avatar_path, face_embeddings_json, cloth_embeddings_json, board_embeddings_json, ref_items_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     s["id"],
@@ -364,6 +596,7 @@ def restore_last_undo(session_id: int) -> dict[str, Any]:
                     s.get("face_embeddings_json", "[]"),
                     s.get("cloth_embeddings_json", "[]"),
                     s.get("board_embeddings_json", "[]"),
+                    s.get("ref_items_json", "[]"),
                     s["created_at"],
                 ),
             )

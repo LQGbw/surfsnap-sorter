@@ -23,12 +23,48 @@ import onnxruntime as ort
 from PIL import Image, ImageOps
 
 from app.database import append_student_embeddings, get_conn, upsert_photo_tag
-from app.paths import AVATARS_DIR, MODELS_DIR, THUMBS_DIR, ensure_runtime_dirs, resolve_model_path
+from app.paths import AVATARS_DIR, DATA_DIR, MODELS_DIR, THUMBS_DIR, ensure_runtime_dirs, resolve_model_path
 from app.scenes import get_scene_profile, infer_is_staff_by_name
 
 YUNET_FILENAME = "face_detection_yunet_2023mar.onnx"
 SFACE_FILENAME = "face_recognition_sface_2021dec.onnx"
 YOLO_FILENAME = "yolov8n.onnx"
+SCRFD_FILENAME = "scrfd_10g_bnkps.onnx"
+AURAFACE_FILENAME = "glintr100.onnx"
+OSNET_FILENAME = "osnet_x0_25_msmt17.onnx"
+
+MODEL_CONFIG_PATH = DATA_DIR / "model_config.json"
+
+MODEL_PROFILES: dict[str, dict[str, Any]] = {
+    "fast_light": {
+        "id": "fast_light",
+        "name": "⚡ 极速轻量版 (YuNet + SFace 128维)",
+        "name_en": "Fast & Light (YuNet + SFace 128D)",
+        "license": "MIT / Apache-2.0 可商用",
+        "size_label": "~50 MB",
+        "face_dim": 128,
+        "face_high_thresh": 0.42,
+        "face_low_thresh": 0.355,
+        "cluster_thresh": 0.40,
+        "weak_face_thresh": 0.295,
+        "desc": "体积小、老旧轻薄本纯 CPU 秒开；适合日常顺光/正脸冲浪课。",
+        "files": [YUNET_FILENAME, SFACE_FILENAME, YOLO_FILENAME],
+    },
+    "pro_accurate": {
+        "id": "pro_accurate",
+        "name": "🏆 旗舰高精版 (SCRFD-10G + AuraFace-v1 512维)",
+        "name_en": "Pro Accurate (SCRFD-10G + AuraFace-v1 512D)",
+        "license": "Apache-2.0 免费可商用",
+        "size_label": "~290 MB",
+        "face_dim": 512,
+        "face_high_thresh": 0.36,
+        "face_low_thresh": 0.28,
+        "cluster_thresh": 0.35,
+        "weak_face_thresh": 0.22,
+        "desc": "ResNet100 512维人脸 + SCRFD 远景小脸检测，强抗大侧脸、湿发遮挡与逆光，支持 Mac CoreML 加速。",
+        "files": [SCRFD_FILENAME, AURAFACE_FILENAME, YOLO_FILENAME],
+    },
+}
 
 MODEL_MIRRORS: dict[str, list[str]] = {
     YUNET_FILENAME: [
@@ -46,7 +82,41 @@ MODEL_MIRRORS: dict[str, list[str]] = {
         "https://hf-mirror.com/SpotLab/YOLOv8Detection/resolve/3005c6751fb19cdeb6b10c066185908faf66a097/yolov8n.onnx",
         "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx",
     ],
+    SCRFD_FILENAME: [
+        "https://hf-mirror.com/fal/AuraFace-v1/resolve/main/scrfd_10g_bnkps.onnx",
+        "https://huggingface.co/fal/AuraFace-v1/resolve/main/scrfd_10g_bnkps.onnx",
+    ],
+    AURAFACE_FILENAME: [
+        "https://hf-mirror.com/fal/AuraFace-v1/resolve/main/glintr100.onnx",
+        "https://huggingface.co/fal/AuraFace-v1/resolve/main/glintr100.onnx",
+    ],
+    OSNET_FILENAME: [
+        "https://hf-mirror.com/kornia/osnet/resolve/main/osnet_x0_25_msmt17.onnx",
+        "https://huggingface.co/kornia/osnet/resolve/main/osnet_x0_25_msmt17.onnx",
+        "https://hf-mirror.com/anriha/osnet_x0_25_msmt17/resolve/main/osnet_x0_25_msmt17.onnx",
+    ],
 }
+
+MODEL_MIN_BYTES: dict[str, int] = {
+    YUNET_FILENAME: 100_000,
+    SFACE_FILENAME: 10_000_000,
+    YOLO_FILENAME: 5_000_000,
+    SCRFD_FILENAME: 10_000_000,
+    AURAFACE_FILENAME: 150_000_000,
+    OSNET_FILENAME: 500_000,
+}
+
+# ArcFace / AuraFace 标准 112x112 5 点对齐参考坐标
+_ARCFACE_REF_PTS = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
 
 # 常用冲浪教学板预设色卡 (BGR) —— 供摄影师一键标记学员板色（即使岸边定妆照没拿板也能直接匹配海里背影！）
 BOARD_COLOR_PRESETS: dict[str, dict[str, Any]] = {
@@ -78,80 +148,265 @@ _ENGINE_LOCK = threading.RLock()
 _DETECTOR: Any = None
 _RECOGNIZER: Any = None
 _YOLO_SESSION: ort.InferenceSession | None = None
+_SCRFD_SESSION: ort.InferenceSession | None = None
+_AURAFACE_SESSION: ort.InferenceSession | None = None
+_OSNET_SESSION: ort.InferenceSession | None = None
+_ACTIVE_ORT_PROVIDER: str = "CPUExecutionProvider"
 _PRESET_BOARD_VECS: dict[str, np.ndarray] = {}
 
 
-def check_models_ready() -> dict[str, Any]:
-    yunet_p = resolve_model_path(YUNET_FILENAME)
-    sface_p = resolve_model_path(SFACE_FILENAME)
-    yolo_p = resolve_model_path(YOLO_FILENAME)
-    face_ok = (
-        yunet_p.exists()
-        and yunet_p.stat().st_size > 100_000
-        and sface_p.exists()
-        and sface_p.stat().st_size > 10_000_000
-    )
-    yolo_ok = yolo_p.exists() and yolo_p.stat().st_size > 5_000_000
+def load_model_config() -> dict[str, Any]:
+    """读取本地离线模型配置（默认直接启用最强可商用旗舰组合 SCRFD-10G + AuraFace-v1 + OSNet + 硬件加速，无需用户手工选型）。"""
+    ensure_runtime_dirs()
+    cfg = {"profile_id": "pro_accurate", "use_hw_accel": True, "enable_osnet_reid": True}
+    if MODEL_CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                if loaded.get("profile_id") in MODEL_PROFILES:
+                    cfg["profile_id"] = loaded["profile_id"]
+                if "use_hw_accel" in loaded:
+                    cfg["use_hw_accel"] = bool(loaded["use_hw_accel"])
+                if "enable_osnet_reid" in loaded:
+                    cfg["enable_osnet_reid"] = bool(loaded["enable_osnet_reid"])
+        except Exception:
+            pass
+    return cfg
+
+
+def save_model_config(
+    profile_id: str,
+    use_hw_accel: bool = True,
+    enable_osnet_reid: bool | None = None,
+) -> dict[str, Any]:
+    """切换本地离线模型档位并重置已加载的会话句柄（下一次推理自动切换）。"""
+    global _DETECTOR, _RECOGNIZER, _YOLO_SESSION, _SCRFD_SESSION, _AURAFACE_SESSION, _OSNET_SESSION
+    if profile_id not in MODEL_PROFILES:
+        raise ValueError(f"不支持的模型档位: {profile_id}")
+    ensure_runtime_dirs()
+    prev = load_model_config()
+    cfg = {
+        "profile_id": profile_id,
+        "use_hw_accel": bool(use_hw_accel),
+        "enable_osnet_reid": prev["enable_osnet_reid"] if enable_osnet_reid is None else bool(enable_osnet_reid),
+    }
+    MODEL_CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _ENGINE_LOCK:
+        _DETECTOR = None
+        _RECOGNIZER = None
+        _YOLO_SESSION = None
+        _SCRFD_SESSION = None
+        _AURAFACE_SESSION = None
+        _OSNET_SESSION = None
+    return get_models_overview()
+
+
+def get_active_model_profile() -> dict[str, Any]:
+    cfg = load_model_config()
+    return MODEL_PROFILES[cfg["profile_id"]]
+
+
+def _get_ort_providers(use_hw_accel: bool = True) -> list[str]:
+    available = ort.get_available_providers()
+    providers: list[str] = []
+    if use_hw_accel:
+        for pref in ("CoreMLExecutionProvider", "CUDAExecutionProvider", "DmlExecutionProvider"):
+            if pref in available:
+                providers.append(pref)
+    if "CPUExecutionProvider" not in providers:
+        providers.append("CPUExecutionProvider")
+    return providers
+
+
+def _create_ort_session(model_path: Path, use_hw_accel: bool = True) -> ort.InferenceSession:
+    global _ACTIVE_ORT_PROVIDER
+    sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = max(2, min(6, (os.cpu_count() or 4)))
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    providers = _get_ort_providers(use_hw_accel=use_hw_accel)
+    try:
+        sess = ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=providers)
+        used = sess.get_providers()
+        if used:
+            _ACTIVE_ORT_PROVIDER = used[0]
+        return sess
+    except Exception:
+        _ACTIVE_ORT_PROVIDER = "CPUExecutionProvider"
+        return ort.InferenceSession(str(model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"])
+
+
+def _is_model_file_ready(filename: str) -> bool:
+    p = resolve_model_path(filename)
+    return p.exists() and p.stat().st_size >= MODEL_MIN_BYTES.get(filename, 100_000)
+
+
+def get_models_overview() -> dict[str, Any]:
+    """返回所有可选模型档位、当前激活档位、硬件加速可用性与各模型本地下载状态。"""
+    cfg = load_model_config()
+    active_id = cfg["profile_id"]
+    profiles_out: list[dict[str, Any]] = []
+    for pid, prof in MODEL_PROFILES.items():
+        ready = all(_is_model_file_ready(fn) for fn in prof["files"])
+        profiles_out.append(
+            {
+                "id": pid,
+                "name": prof["name"],
+                "name_en": prof["name_en"],
+                "license": prof["license"],
+                "size_label": prof["size_label"],
+                "face_dim": prof["face_dim"],
+                "desc": prof["desc"],
+                "ready": ready,
+                "active": pid == active_id,
+            }
+        )
     return {
-        "ready": face_ok and yolo_ok,
-        "face_ready": face_ok,
-        "yolo_ready": yolo_ok,
-        "yunet_path": str(yunet_p),
-        "sface_path": str(sface_p),
-        "yolo_path": str(yolo_p),
+        "active_profile": active_id,
+        "use_hw_accel": cfg["use_hw_accel"],
+        "enable_osnet_reid": cfg["enable_osnet_reid"],
+        "osnet_ready": _is_model_file_ready(OSNET_FILENAME),
+        "available_providers": ort.get_available_providers(),
+        "active_provider": _ACTIVE_ORT_PROVIDER,
+        "profiles": profiles_out,
+        "ready": all(_is_model_file_ready(fn) for fn in MODEL_PROFILES[active_id]["files"]),
         "models_dir": str(MODELS_DIR),
     }
 
 
-def ensure_models(progress_cb: Callable[[str], None] | None = None) -> tuple[Path, Path, Path]:
-    """确保人脸与冲浪板检测 3 个轻量 ONNX 模型全部就绪（打包进 .exe 后完全离线运行）。"""
-    ensure_runtime_dirs()
-    min_sizes = {
-        YUNET_FILENAME: 100_000,
-        SFACE_FILENAME: 10_000_000,
-        YOLO_FILENAME: 5_000_000,
+def check_models_ready() -> dict[str, Any]:
+    overview = get_models_overview()
+    yunet_p = resolve_model_path(YUNET_FILENAME)
+    sface_p = resolve_model_path(SFACE_FILENAME)
+    yolo_p = resolve_model_path(YOLO_FILENAME)
+    return {
+        "ready": overview["ready"],
+        "active_profile": overview["active_profile"],
+        "face_ready": _is_model_file_ready(YUNET_FILENAME) and _is_model_file_ready(SFACE_FILENAME),
+        "pro_ready": _is_model_file_ready(SCRFD_FILENAME) and _is_model_file_ready(AURAFACE_FILENAME),
+        "yolo_ready": _is_model_file_ready(YOLO_FILENAME),
+        "yunet_path": str(yunet_p),
+        "sface_path": str(sface_p),
+        "yolo_path": str(yolo_p),
+        "models_dir": str(MODELS_DIR),
+        "available_providers": overview["available_providers"],
     }
-    for fname, urls in MODEL_MIRRORS.items():
-        target = resolve_model_path(fname)
-        min_bytes = min_sizes[fname]
-        if target.exists() and target.stat().st_size >= min_bytes:
-            continue
 
-        target = MODELS_DIR / fname
-        tmp_target = MODELS_DIR / (fname + ".part")
-        last_err: Exception | None = None
 
-        for url in urls:
-            try:
-                if progress_cb:
-                    progress_cb(f"首次初始化：正在下载本地离线模型 {fname} ...")
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 SurfPhotoSorter/1.1"})
-                with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_target, "wb") as out:
-                    while True:
-                        chunk = resp.read(256 * 1024)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                if tmp_target.exists() and tmp_target.stat().st_size >= min_bytes:
-                    os.replace(tmp_target, target)
-                    last_err = None
-                    break
-            except Exception as exc:
-                last_err = exc
-                if tmp_target.exists():
-                    try:
-                        tmp_target.unlink()
-                    except OSError:
-                        pass
+def download_model_file(
+    fname: str,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> Path:
+    """下载单个 ONNX 模型文件（优先国内 hf-mirror，支持实时字节进度回调）。"""
+    ensure_runtime_dirs()
+    target = resolve_model_path(fname)
+    min_bytes = MODEL_MIN_BYTES.get(fname, 100_000)
+    if target.exists() and target.stat().st_size >= min_bytes:
+        return target
 
-        if last_err is not None or not target.exists():
-            raise RuntimeError(f"无法下载模型 {fname}，请检查网络或将模型放入 {MODELS_DIR}: {last_err}")
+    target = MODELS_DIR / fname
+    tmp_target = MODELS_DIR / (fname + ".part")
+    last_err: Exception | None = None
 
-    return (
-        resolve_model_path(YUNET_FILENAME),
-        resolve_model_path(SFACE_FILENAME),
-        resolve_model_path(YOLO_FILENAME),
-    )
+    for url in MODEL_MIRRORS.get(fname, []):
+        try:
+            if progress_cb:
+                progress_cb(0, 100, f"正在下载离线模型 {fname} ...")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 SurfPhotoSorter/1.2"})
+            with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_target, "wb") as out:
+                total_len = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb and total_len > 0:
+                        mb_done = downloaded / (1024 * 1024)
+                        mb_tot = total_len / (1024 * 1024)
+                        progress_cb(downloaded, total_len, f"正在下载 {fname} ({mb_done:.1f}/{mb_tot:.1f} MB)...")
+            if tmp_target.exists() and tmp_target.stat().st_size >= min_bytes:
+                os.replace(tmp_target, target)
+                last_err = None
+                break
+        except Exception as exc:
+            last_err = exc
+            if tmp_target.exists():
+                try:
+                    tmp_target.unlink()
+                except OSError:
+                    pass
+
+    if last_err is not None or not target.exists():
+        raise RuntimeError(f"无法下载模型 {fname}，请检查网络或手动将模型放入 {MODELS_DIR}: {last_err}")
+    return target
+
+
+def ensure_profile_models(
+    profile_id: str | None = None,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Path]:
+    """确保指定模型档位（或 osnet_reid 附加包）所需的全部 ONNX 权重文件就绪。"""
+    if profile_id == "osnet_reid":
+        return {OSNET_FILENAME: download_model_file(OSNET_FILENAME, progress_cb=progress_cb)}
+    pid = profile_id or load_model_config()["profile_id"]
+    prof = MODEL_PROFILES[pid]
+    paths: dict[str, Path] = {}
+    for fname in prof["files"]:
+        paths[fname] = download_model_file(fname, progress_cb=progress_cb)
+    return paths
+
+
+def _get_osnet_session() -> ort.InferenceSession | None:
+    """按需懒加载轻量级 OSNet 人体 Re-ID ONNX 模型（仅 ~1.5MB，MIT 协议免费可商用）。"""
+    global _OSNET_SESSION
+    cfg = load_model_config()
+    if not cfg.get("enable_osnet_reid"):
+        return None
+    if not _is_model_file_ready(OSNET_FILENAME):
+        return None
+    with _ENGINE_LOCK:
+        if _OSNET_SESSION is None:
+            p = resolve_model_path(OSNET_FILENAME)
+            _OSNET_SESSION = _create_ort_session(p, use_hw_accel=cfg.get("use_hw_accel", True))
+        return _OSNET_SESSION
+
+
+def extract_person_reid_descriptor(img_bgr: np.ndarray, person_bbox: list[int]) -> list[float] | None:
+    """使用 OSNet 提取 512 维深度人体外观向量（编码身形、发型、防晒服款式、泳裤纹理，强抗同款黑湿衣与光照变化）。"""
+    sess = _get_osnet_session()
+    if sess is None or img_bgr is None or img_bgr.size == 0:
+        return None
+    h, w = img_bgr.shape[:2]
+    px, py, pw, ph = person_bbox
+    x1, y1 = max(0, int(px)), max(0, int(py))
+    x2, y2 = min(w, int(px + pw)), min(h, int(py + ph))
+    if (x2 - x1) < 16 or (y2 - y1) < 24:
+        return None
+    crop = img_bgr[y1:y2, x1:x2]
+    resized = cv2.resize(crop, (128, 256), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    normed = (rgb - mean) / std
+    blob = np.expand_dims(normed.transpose(2, 0, 1), axis=0)
+    try:
+        inp_name = sess.get_inputs()[0].name
+        emb = sess.run(None, {inp_name: blob})[0].ravel().astype(np.float32)
+        emb_norm = l2_normalize(emb)
+        return [round(float(x), 5) for x in emb_norm]
+    except Exception:
+        return None
+
+
+def ensure_models(progress_cb: Callable[[str], None] | None = None) -> tuple[Path, Path, Path]:
+    """兼容旧接口：确保轻量版 3 个 ONNX 模型就绪。"""
+    def _wrap(cur: int, tot: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(msg)
+
+    p_map = ensure_profile_models("fast_light", progress_cb=_wrap)
+    return p_map[YUNET_FILENAME], p_map[SFACE_FILENAME], p_map[YOLO_FILENAME]
 
 
 def _safe_cv_model_path(model_path: Path) -> str:
@@ -162,7 +417,7 @@ def _safe_cv_model_path(model_path: Path) -> str:
         return p_str
     except UnicodeEncodeError:
         cache_dir = (
-            Path(os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "C:/Temp") / "SurfPhotoSorterModels"
+            Path(os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "/tmp") / "SurfPhotoSorterModels"
         )
         os.makedirs(cache_dir, exist_ok=True)
         dst = cache_dir / model_path.name
@@ -172,10 +427,32 @@ def _safe_cv_model_path(model_path: Path) -> str:
 
 
 def _get_models(progress_cb: Callable[[str], None] | None = None) -> tuple[Any, Any, ort.InferenceSession]:
-    global _DETECTOR, _RECOGNIZER, _YOLO_SESSION
+    """按当前选择的模型档位懒加载检测/识别/YOLO 会话。"""
+    global _DETECTOR, _RECOGNIZER, _YOLO_SESSION, _SCRFD_SESSION, _AURAFACE_SESSION
+    cfg = load_model_config()
+    pid = cfg["profile_id"]
+    use_hw = cfg["use_hw_accel"]
+
+    def _wrap(cur: int, tot: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(msg)
+
     with _ENGINE_LOCK:
-        if _DETECTOR is None or _RECOGNIZER is None or _YOLO_SESSION is None:
-            yunet_p, sface_p, yolo_p = ensure_models(progress_cb=progress_cb)
+        if _YOLO_SESSION is None:
+            yolo_p = download_model_file(YOLO_FILENAME, progress_cb=_wrap)
+            _YOLO_SESSION = _create_ort_session(yolo_p, use_hw_accel=use_hw)
+
+        if pid == "pro_accurate":
+            if _SCRFD_SESSION is None or _AURAFACE_SESSION is None:
+                scrfd_p = download_model_file(SCRFD_FILENAME, progress_cb=_wrap)
+                aura_p = download_model_file(AURAFACE_FILENAME, progress_cb=_wrap)
+                _SCRFD_SESSION = _create_ort_session(scrfd_p, use_hw_accel=use_hw)
+                _AURAFACE_SESSION = _create_ort_session(aura_p, use_hw_accel=use_hw)
+            return _SCRFD_SESSION, _AURAFACE_SESSION, _YOLO_SESSION
+
+        if _DETECTOR is None or _RECOGNIZER is None:
+            yunet_p = download_model_file(YUNET_FILENAME, progress_cb=_wrap)
+            sface_p = download_model_file(SFACE_FILENAME, progress_cb=_wrap)
             if _DETECTOR is None:
                 _DETECTOR = cv2.FaceDetectorYN.create(
                     model=_safe_cv_model_path(yunet_p),
@@ -187,15 +464,6 @@ def _get_models(progress_cb: Callable[[str], None] | None = None) -> tuple[Any, 
                 )
             if _RECOGNIZER is None:
                 _RECOGNIZER = cv2.FaceRecognizerSF.create(model=_safe_cv_model_path(sface_p), config="")
-            if _YOLO_SESSION is None:
-                sess_opts = ort.SessionOptions()
-                sess_opts.intra_op_num_threads = max(2, min(6, (os.cpu_count() or 4)))
-                sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                _YOLO_SESSION = ort.InferenceSession(
-                    str(yolo_p),
-                    sess_options=sess_opts,
-                    providers=["CPUExecutionProvider"],
-                )
         return _DETECTOR, _RECOGNIZER, _YOLO_SESSION
 
 
@@ -228,7 +496,143 @@ def l2_normalize(vec: np.ndarray) -> np.ndarray:
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
+    if a.shape != b.shape or a.size == 0:
+        return 0.0
     return float(np.dot(a, b))
+
+
+# ==================== 统一双档位人脸检测与特征提取 (YuNet+SFace / SCRFD-10G+AuraFace-v1) ====================
+
+
+def _detect_faces_scrfd(
+    img_bgr: np.ndarray,
+    scrfd_sess: ort.InferenceSession,
+    score_thresh: float = 0.50,
+    nms_thresh: float = 0.40,
+) -> list[dict[str, Any]]:
+    """纯 ONNX 运行 SCRFD-10G 检测人脸框与 5 点关键点（强抗远景小脸与大侧脸）。"""
+    h, w = img_bgr.shape[:2]
+    input_size = 640
+    scale = min(input_size / max(1, w), input_size / max(1, h))
+    nw, nh = int(round(w * scale)), int(round(h * scale))
+    resized = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    canvas = np.zeros((input_size, input_size, 3), dtype=np.uint8)
+    canvas[:nh, :nw] = resized
+
+    blob = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32)
+    blob = (blob - 127.5) / 128.0
+    blob = np.expand_dims(blob.transpose(2, 0, 1), axis=0)
+
+    input_name = scrfd_sess.get_inputs()[0].name
+    outputs = scrfd_sess.run(None, {input_name: blob})
+
+    # SCRFD 9 outputs: [scores_s8, scores_s16, scores_s32, bboxes_s8, bboxes_s16, bboxes_s32, kps_s8, kps_s16, kps_s32]
+    strides = (8, 16, 32)
+    fmc = 3
+    all_boxes: list[list[int]] = []
+    all_scores: list[float] = []
+    all_kps: list[np.ndarray] = []
+
+    for idx, stride in enumerate(strides):
+        scores = outputs[idx].reshape(-1)
+        bbox_preds = outputs[idx + fmc].reshape(-1, 4) * stride
+        kps_preds = outputs[idx + fmc * 2].reshape(-1, 10) * stride
+
+        fh, fw = input_size // stride, input_size // stride
+        yv, xv = np.mgrid[:fh, :fw]
+        centers = np.stack([xv, yv], axis=-1).reshape(-1, 2).astype(np.float32) * stride
+        num_anchors = max(1, len(scores) // len(centers))
+        if num_anchors > 1:
+            centers = np.repeat(centers, num_anchors, axis=0)
+
+        keep_idx = np.where(scores >= score_thresh)[0]
+        if keep_idx.size == 0:
+            continue
+
+        c_sel = centers[keep_idx]
+        b_sel = bbox_preds[keep_idx]
+        k_sel = kps_preds[keep_idx]
+        s_sel = scores[keep_idx]
+
+        x1 = (c_sel[:, 0] - b_sel[:, 0]) / scale
+        y1 = (c_sel[:, 1] - b_sel[:, 1]) / scale
+        x2 = (c_sel[:, 0] + b_sel[:, 2]) / scale
+        y2 = (c_sel[:, 1] + b_sel[:, 3]) / scale
+
+        for i in range(len(keep_idx)):
+            bx1 = int(max(0, min(w - 1, round(float(x1[i])))))
+            by1 = int(max(0, min(h - 1, round(float(y1[i])))))
+            bx2 = int(max(bx1 + 1, min(w, round(float(x2[i])))))
+            by2 = int(max(by1 + 1, min(h, round(float(y2[i])))))
+            bw_i, bh_i = bx2 - bx1, by2 - by1
+            if bw_i < 16 or bh_i < 16:
+                continue
+            pts = np.zeros((5, 2), dtype=np.float32)
+            for p_i in range(5):
+                pts[p_i, 0] = (c_sel[i, 0] + k_sel[i, p_i * 2]) / scale
+                pts[p_i, 1] = (c_sel[i, 1] + k_sel[i, p_i * 2 + 1]) / scale
+            all_boxes.append([bx1, by1, bw_i, bh_i])
+            all_scores.append(float(s_sel[i]))
+            all_kps.append(pts)
+
+    if not all_boxes:
+        return []
+
+    keep = cv2.dnn.NMSBoxes(all_boxes, all_scores, score_thresh, nms_thresh)
+    results: list[dict[str, Any]] = []
+    if len(keep) > 0:
+        for k in np.array(keep).ravel():
+            ki = int(k)
+            results.append({"bbox": all_boxes[ki], "score": all_scores[ki], "kps": all_kps[ki]})
+    results.sort(key=lambda d: d["bbox"][2] * d["bbox"][3] * d["score"], reverse=True)
+    return results
+
+
+def _embed_face_auraface(img_bgr: np.ndarray, kps: np.ndarray, aura_sess: ort.InferenceSession) -> np.ndarray:
+    """使用 5 点仿射对齐裁剪 112x112 人脸并通过 AuraFace-v1 (Apache-2.0) 提取 512 维 L2 归一化特征向量。"""
+    M, _ = cv2.estimateAffinePartial2D(kps.astype(np.float32), _ARCFACE_REF_PTS, method=cv2.LMEDS)
+    if M is None:
+        aligned = cv2.resize(img_bgr, (112, 112), interpolation=cv2.INTER_LINEAR)
+    else:
+        aligned = cv2.warpAffine(img_bgr, M, (112, 112), borderValue=0.0)
+    rgb = cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB).astype(np.float32)
+    blob = np.expand_dims(((rgb - 127.5) / 127.5).transpose(2, 0, 1), axis=0)
+    inp_name = aura_sess.get_inputs()[0].name
+    emb = aura_sess.run(None, {inp_name: blob})[0].ravel().astype(np.float32)
+    return l2_normalize(emb)
+
+
+def _detect_and_embed_faces(img_bgr: np.ndarray, max_faces: int = 8) -> list[dict[str, Any]]:
+    """根据当前激活的模型档位统一执行人脸检测与特征提取，返回 [{'bbox': [x,y,w,h], 'score': float, 'vec': np.ndarray}]。"""
+    h, w = img_bgr.shape[:2]
+    pid = load_model_config()["profile_id"]
+    detector, recognizer, _ = _get_models()
+
+    out: list[dict[str, Any]] = []
+    with _ENGINE_LOCK:
+        if pid == "pro_accurate":
+            dets = _detect_faces_scrfd(img_bgr, detector, score_thresh=0.50)
+            for d in dets[:max_faces]:
+                vec = _embed_face_auraface(img_bgr, d["kps"], recognizer)
+                out.append({"bbox": d["bbox"], "score": d["score"], "vec": vec})
+        else:
+            detector.setInputSize((w, h))
+            _, raw_faces = detector.detect(img_bgr)
+            if raw_faces is not None and len(raw_faces) > 0:
+                order = sorted(
+                    range(len(raw_faces)),
+                    key=lambda i: float(raw_faces[i][2] * raw_faces[i][3]) * float(raw_faces[i][-1]),
+                    reverse=True,
+                )
+                for idx in order[:max_faces]:
+                    f_row = raw_faces[idx]
+                    fx, fy, fw, fh = int(max(0, f_row[0])), int(max(0, f_row[1])), int(f_row[2]), int(f_row[3])
+                    if fw < 18 or fh < 18:
+                        continue
+                    aligned = recognizer.alignCrop(img_bgr, f_row)
+                    vec = l2_normalize(recognizer.feature(aligned).ravel().astype(np.float32))
+                    out.append({"bbox": [fx, fy, fw, fh], "score": float(f_row[-1]), "vec": vec})
+    return out
 
 
 # ==================== YOLOv8n 人体 + 冲浪板/滑板联合检测 ====================
@@ -693,6 +1097,7 @@ def analyze_single_photo(
             "faces": json.loads(photo_row.get("faces_json") or "[]"),
             "cloth_vec": json.loads(photo_row.get("cloth_vec_json") or "[]"),
             "board_vec": json.loads(photo_row.get("board_vec_json") or "[]"),
+            "reid_vec": json.loads(photo_row.get("reid_vec_json") or "[]"),
             "objects": json.loads(photo_row.get("objects_json") or "[]"),
         }
 
@@ -724,6 +1129,7 @@ def analyze_single_photo(
     for p_obj in persons:
         t_patch = _torso_patch_from_person_box(img_bgr, p_obj["bbox"])
         p_obj["cloth_vec"] = extract_clothing_patch_descriptor(t_patch) if t_patch is not None else []
+        p_obj["reid_vec"] = extract_person_reid_descriptor(img_bgr, p_obj["bbox"]) or []
         paired_b = _pair_board_to_person(p_obj["bbox"], boards)
         if paired_b and paired_b.get("board_vec"):
             p_obj["board_vec"] = paired_b["board_vec"]
@@ -736,82 +1142,70 @@ def analyze_single_photo(
         else:
             p_obj["board_vec"] = []
 
-    # 2. YuNet + SFace 人脸检测与特征提取（含舞蹈室镜面倒影 / 球场看台背景小脸过滤！）
+    # 2. 统一双档位人脸检测与特征提取 (YuNet+SFace / SCRFD-10G+AuraFace-v1，含镜面/远景过滤)
     faces_out: list[dict[str, Any]] = []
     min_fg_ratio = float(profile.get("foreground_min_face_area_ratio") or 0.0)
-    with _ENGINE_LOCK:
-        detector.setInputSize((w, h))
-        _, raw_faces = detector.detect(img_bgr)
+    raw_detected = _detect_and_embed_faces(img_bgr, max_faces=8)
+    if raw_detected:
+        max_face_area = max(float(rf["bbox"][2] * rf["bbox"][3]) for rf in raw_detected)
+        used_person_indices: set[int] = set()
+        for rf in raw_detected:
+            fx, fy, fw, fh = rf["bbox"]
+            det_score = float(rf["score"])
+            if fw < 20 or fh < 20:
+                continue
+            if min_fg_ratio > 0 and max_face_area > 0 and (fw * fh) < (min_fg_ratio * max_face_area) and det_score < 0.91:
+                continue
 
-        if raw_faces is not None and len(raw_faces) > 0:
-            max_face_area = max(float(rf[2] * rf[3]) for rf in raw_faces)
-            order = sorted(
-                range(len(raw_faces)),
-                key=lambda i: float(raw_faces[i][2] * raw_faces[i][3]) * float(raw_faces[i][-1]),
-                reverse=True,
+            bbox = [fx, fy, fw, fh]
+            fcx, fcy = fx + 0.5 * fw, fy + 0.5 * fh
+
+            matched_person = None
+            matched_p_idx = -1
+            for p_idx, p_obj in enumerate(persons):
+                px, py, pw, ph = p_obj["bbox"]
+                if (px - 0.2 * pw <= fcx <= px + 1.2 * pw) and (py - 0.2 * ph <= fcy <= py + 0.55 * ph):
+                    matched_person = p_obj
+                    matched_p_idx = p_idx
+                    break
+
+            if matched_p_idx != -1:
+                if matched_p_idx in used_person_indices and det_score < 0.85:
+                    continue
+                used_person_indices.add(matched_p_idx)
+            elif persons and det_score < 0.78:
+                continue
+
+            feat = rf["vec"]
+            torso_patch = _torso_patch_below_face(img_bgr, bbox)
+            torso_vec = extract_clothing_patch_descriptor(torso_patch) if torso_patch is not None else None
+            if not torso_vec and matched_person and matched_person.get("cloth_vec"):
+                torso_vec = matched_person["cloth_vec"]
+
+            face_board_vec = matched_person.get("board_vec", []) if matched_person else []
+            avatar_name = save_face_avatar(img_bgr, bbox, prefix=f"p{photo_row['id']}")
+
+            faces_out.append(
+                {
+                    "bbox": bbox,
+                    "bbox_norm": [round(fx / w, 4), round(fy / h, 4), round(fw / w, 4), round(fh / h, 4)],
+                    "score": round(det_score, 4),
+                    "vec": [round(float(x), 5) for x in feat],
+                    "cloth_vec": torso_vec or [],
+                    "board_vec": face_board_vec or [],
+                    "avatar": avatar_name,
+                }
             )
-            used_person_indices: set[int] = set()
-            for idx in order[:8]:
-                f_row = raw_faces[idx]
-                fx, fy, fw, fh = int(max(0, f_row[0])), int(max(0, f_row[1])), int(f_row[2]), int(f_row[3])
-                det_score = float(f_row[-1])
-                if fw < 20 or fh < 20:
-                    continue
-                # 舞蹈镜子倒影与赛场背景围观小脸过滤：面积显著小于前景主摄人物且非超近景高置信度时忽略
-                if min_fg_ratio > 0 and max_face_area > 0 and (fw * fh) < (min_fg_ratio * max_face_area) and det_score < 0.91:
-                    continue
 
-                bbox = [fx, fy, fw, fh]
-                fcx, fcy = fx + 0.5 * fw, fy + 0.5 * fh
-
-                # 查找包含此人脸的 YOLOv8 人体框（每个人体最多绑定一张主脸，过滤海浪反光假脸！）
-                matched_person = None
-                matched_p_idx = -1
-                for p_idx, p_obj in enumerate(persons):
-                    px, py, pw, ph = p_obj["bbox"]
-                    if (px - 0.2 * pw <= fcx <= px + 1.2 * pw) and (py - 0.2 * ph <= fcy <= py + 0.55 * ph):
-                        matched_person = p_obj
-                        matched_p_idx = p_idx
-                        break
-
-                # 若画面已检出明确人体，而此低分小脸既不在任何人体头部区域、或同一人体身上重复检出第二张假脸，则剔除
-                if matched_p_idx != -1:
-                    if matched_p_idx in used_person_indices and det_score < 0.85:
-                        continue
-                    used_person_indices.add(matched_p_idx)
-                elif persons and det_score < 0.78:
-                    continue
-
-                aligned = recognizer.alignCrop(img_bgr, f_row)
-                feat = l2_normalize(recognizer.feature(aligned).ravel().astype(np.float32))
-
-                torso_patch = _torso_patch_below_face(img_bgr, bbox)
-                torso_vec = extract_clothing_patch_descriptor(torso_patch) if torso_patch is not None else None
-                if not torso_vec and matched_person and matched_person.get("cloth_vec"):
-                    torso_vec = matched_person["cloth_vec"]
-
-                face_board_vec = matched_person.get("board_vec", []) if matched_person else []
-                avatar_name = save_face_avatar(img_bgr, bbox, prefix=f"p{photo_row['id']}")
-
-                faces_out.append(
-                    {
-                        "bbox": bbox,
-                        "bbox_norm": [round(fx / w, 4), round(fy / h, 4), round(fw / w, 4), round(fh / h, 4)],
-                        "score": round(det_score, 4),
-                        "vec": [round(float(x), 5) for x in feat],
-                        "cloth_vec": torso_vec or [],
-                        "board_vec": face_board_vec or [],
-                        "avatar": avatar_name,
-                    }
-                )
-
-    # 3. 汇总本张照片主摄目标的防晒服特征 (whole_cloth_vec) 与冲浪板颜色特征 (whole_board_vec)
+    # 3. 汇总本张照片主摄目标的防晒服特征 (whole_cloth_vec)、OSNet深度人体特征 (whole_reid_vec) 与冲浪板颜色特征 (whole_board_vec)
     whole_cloth_vec: list[float] = []
     whole_board_vec: list[float] = []
+    whole_reid_vec: list[float] = []
 
     if persons:
         whole_cloth_vec = persons[0].get("cloth_vec") or []
         whole_board_vec = persons[0].get("board_vec") or []
+        whole_reid_vec = persons[0].get("reid_vec") or []
 
     if not whole_cloth_vec and faces_out and faces_out[0].get("cloth_vec"):
         whole_cloth_vec = faces_out[0]["cloth_vec"]
@@ -844,13 +1238,14 @@ def analyze_single_photo(
         conn.execute(
             """
             UPDATE photos
-            SET ai_processed = 1, faces_json = ?, cloth_vec_json = ?, board_vec_json = ?, objects_json = ?
+            SET ai_processed = 1, faces_json = ?, cloth_vec_json = ?, board_vec_json = ?, reid_vec_json = ?, objects_json = ?
             WHERE id = ?
             """,
             (
                 json.dumps(faces_out),
                 json.dumps(whole_cloth_vec),
                 json.dumps(whole_board_vec),
+                json.dumps(whole_reid_vec),
                 json.dumps(objects_summary),
                 photo_row["id"],
             ),
@@ -860,6 +1255,7 @@ def analyze_single_photo(
         "faces": faces_out,
         "cloth_vec": whole_cloth_vec,
         "board_vec": whole_board_vec,
+        "reid_vec": whole_reid_vec,
         "objects": objects_summary,
     }
 
@@ -919,7 +1315,11 @@ def bind_anchor_photo_to_student(
         face_vec=chosen_face_vec,
         cloth_vec=chosen_cloth_vec,
         board_vec=chosen_board_vec,
+        reid_vec=analysis.get("reid_vec") or None,
         avatar_rel=avatar_name,
+        ref_source="manual",
+        ref_photo_id=photo_id,
+        ref_thumb_url=f"/avatars/{avatar_name}" if avatar_name else f"/thumbs/{photo['thumb_path']}",
     )
 
     person_cnt = sum(1 for o in (analysis.get("objects") or []) if o.get("type") == "person")
@@ -1038,26 +1438,18 @@ def learn_reference_image_bytes_for_student(student_id: int, img_bytes: bytes) -
     chosen_face_vec: list[float] | None = None
     avatar_name: str | None = None
 
-    with _ENGINE_LOCK:
-        detector.setInputSize((w, h))
-        _, raw_faces = detector.detect(img_bgr)
-        if raw_faces is not None and len(raw_faces) > 0:
-            best_idx = max(
-                range(len(raw_faces)),
-                key=lambda i: float(raw_faces[i][2] * raw_faces[i][3]) * float(raw_faces[i][-1]),
-            )
-            f_row = raw_faces[best_idx]
-            fx, fy, fw, fh = int(max(0, f_row[0])), int(max(0, f_row[1])), int(f_row[2]), int(f_row[3])
-            if fw >= 18 and fh >= 18:
-                aligned = recognizer.alignCrop(img_bgr, f_row)
-                feat = l2_normalize(recognizer.feature(aligned).ravel().astype(np.float32))
-                chosen_face_vec = [round(float(x), 5) for x in feat]
-                bbox = [fx, fy, fw, fh]
-                avatar_name = save_face_avatar(img_bgr, bbox, prefix=f"ref_s{student_id}")
-                if not chosen_cloth_vec:
-                    t_below = _torso_patch_below_face(img_bgr, bbox)
-                    if t_below is not None:
-                        chosen_cloth_vec = extract_clothing_patch_descriptor(t_below)
+    raw_ref_faces = _detect_and_embed_faces(img_bgr, max_faces=4)
+    if raw_ref_faces:
+        best_rf = raw_ref_faces[0]
+        fx, fy, fw, fh = best_rf["bbox"]
+        if fw >= 18 and fh >= 18:
+            chosen_face_vec = [round(float(x), 5) for x in best_rf["vec"]]
+            bbox = [fx, fy, fw, fh]
+            avatar_name = save_face_avatar(img_bgr, bbox, prefix=f"ref_s{student_id}")
+            if not chosen_cloth_vec:
+                t_below = _torso_patch_below_face(img_bgr, bbox)
+                if t_below is not None:
+                    chosen_cloth_vec = extract_clothing_patch_descriptor(t_below)
 
     if not avatar_name:
         if persons:
@@ -1079,6 +1471,8 @@ def learn_reference_image_bytes_for_student(student_id: int, img_bytes: bytes) -
         cloth_vec=chosen_cloth_vec,
         board_vec=chosen_board_vec,
         avatar_rel=avatar_name,
+        ref_source="upload",
+        ref_thumb_url=f"/avatars/{avatar_name}" if avatar_name else "",
     )
 
     return {
@@ -1110,7 +1504,8 @@ def auto_cluster_unknown_faces(
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """无岸边点名照时：自动抽帧聚类全卡面孔，并同步采集每人脚下关联的冲浪板颜色与防晒服特征！"""
-    _get_models(progress_cb=lambda msg: progress_cb(0, 100, msg) if progress_cb else None)
+    ensure_profile_models(progress_cb=progress_cb)
+    _get_models()
 
     with get_conn() as conn:
         photos = [
@@ -1145,7 +1540,7 @@ def auto_cluster_unknown_faces(
         res = analyze_single_photo(p)
         for f_idx, f in enumerate(res["faces"]):
             fw, fh = f["bbox"][2], f["bbox"][3]
-            if f["score"] >= 0.66 and fw >= 26 and fh >= 26:
+            if f["score"] >= 0.68 and fw >= 30 and fh >= 30:
                 face_samples.append(
                     {
                         "photo_id": p["id"],
@@ -1155,6 +1550,8 @@ def auto_cluster_unknown_faces(
                         "cloth_vec": f.get("cloth_vec") or [],
                         "board_vec": f.get("board_vec") or (res["board_vec"] if len(res["faces"]) == 1 else []),
                         "avatar": f.get("avatar") or "",
+                        "face_side": max(int(fw), int(fh)),
+                        "det_score": float(f["score"]),
                         "quality": float(f["score"]) * ((fw * fh) ** 0.35),
                     }
                 )
@@ -1167,8 +1564,12 @@ def auto_cluster_unknown_faces(
         for fv in json.loads(st.get("face_embeddings_json") or "[]"):
             known_vecs.append(np.array(fv, dtype=np.float32))
 
+    active_mprof = get_active_model_profile()
+    face_low_th = float(active_mprof["face_low_thresh"])
+    cluster_th = float(active_mprof["cluster_thresh"])
+
     unassigned_samples = [
-        s for s in face_samples if not (known_vecs and max(cosine_sim(s["vec"], kv) for kv in known_vecs) >= FACE_LOW_THRESH)
+        s for s in face_samples if not (known_vecs and max(cosine_sim(s["vec"], kv) for kv in known_vecs) >= face_low_th)
     ]
 
     unassigned_samples.sort(key=lambda x: x["quality"], reverse=True)
@@ -1185,7 +1586,7 @@ def auto_cluster_unknown_faces(
                 best_sim = sim
                 best_c = c
 
-        if best_c is not None and best_sim >= 0.40:
+        if best_c is not None and best_sim >= cluster_th:
             best_c["members"].append(s)
             best_c["bursts"].add(s["burst_id"])
             mat = np.stack([m["vec"] for m in best_c["members"][:8]], axis=0)
@@ -1193,35 +1594,105 @@ def auto_cluster_unknown_faces(
         else:
             clusters.append({"centroid": s["vec"].copy(), "members": [s], "bursts": {s["burst_id"]}})
 
+    # 二阶段层次凝聚合并 (Agglomerative Bridge Merge)：
+    # 解决同一冲浪者“正脸簇”与“湿发侧脸簇”在单遍贪心扫描时先被拆成两簇、后出现 45° 过渡帧桥接的问题
+    bridge_pair_th = float(active_mprof["face_high_thresh"]) + 0.05
+    bridge_mean_th = cluster_th - 0.025
+    merged_any = True
+    while merged_any and len(clusters) > 1:
+        merged_any = False
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                ci, cj = clusters[i], clusters[j]
+                c_sim = cosine_sim(ci["centroid"], cj["centroid"])
+                top_pair_sim = max(
+                    cosine_sim(mi["vec"], mj["vec"])
+                    for mi in ci["members"][:6]
+                    for mj in cj["members"][:6]
+                )
+                if c_sim >= bridge_mean_th or (top_pair_sim >= bridge_pair_th and c_sim >= (cluster_th - 0.08)):
+                    ci["members"].extend(cj["members"])
+                    ci["members"].sort(key=lambda x: x["quality"], reverse=True)
+                    ci["bursts"].update(cj["bursts"])
+                    mat = np.stack([m["vec"] for m in ci["members"][:8]], axis=0)
+                    ci["centroid"] = l2_normalize(mat.mean(axis=0))
+                    clusters.pop(j)
+                    merged_any = True
+                    break
+            if merged_any:
+                break
+
     clusters.sort(key=lambda c: (len(c["bursts"]), len(c["members"])), reverse=True)
-    valid_clusters = ([c for c in clusters if len(c["members"]) >= 2] or clusters)[:max_new_students]
+    # 过滤“仅在单组连拍里闪现一次的远景小脸/低头水花噪点/路人”：
+    # 重点修复：已有已建档角色 (existing_students 非空) 时，绝不启用 `or clusters` 兜底把残余单帧废脸强行建为新角色！
+    if len(burst_map) > 5:
+        multi_or_portrait = [
+            c
+            for c in clusters
+            if len(c["bursts"]) >= 2
+            or (c["members"][0].get("face_side", 0) >= 76 and c["members"][0].get("det_score", 0.0) >= 0.84)
+        ]
+        if existing_students:
+            valid_clusters = multi_or_portrait[:max_new_students]
+        else:
+            valid_clusters = (multi_or_portrait or [c for c in clusters if len(c["members"]) >= 2] or clusters)[:max_new_students]
+    else:
+        multi_two = [c for c in clusters if len(c["members"]) >= 2]
+        valid_clusters = (multi_two if existing_students else (multi_two or clusters))[:max_new_students]
+
+    if not valid_clusters:
+        return {"created_students": 0, "faces_scanned": len(face_samples)}
 
     created = 0
-    base_idx = len(existing_students) + 1
+    existing_names = {str(st.get("name") or "").strip() for st in existing_students}
+    next_num = len(existing_students) + 1
     import time
+    import uuid
 
     with get_conn() as conn:
-        for offset, c in enumerate(valid_clusters):
+        for c in valid_clusters:
+            while f"人物 {next_num:02d}" in existing_names:
+                next_num += 1
+            st_name = f"人物 {next_num:02d}"
+            existing_names.add(st_name)
+            next_num += 1
             rep = c["members"][0]
             face_protos = [m["vec"].tolist() for m in c["members"][:6]]
             cloth_protos = [m["cloth_vec"] for m in c["members"][:6] if m["cloth_vec"]]
             board_protos = [m["board_vec"] for m in c["members"][:6] if m["board_vec"]]
-            st_name = f"学员_{base_idx + offset:02d}"
+            ref_items = [
+                {
+                    "id": uuid.uuid4().hex[:10],
+                    "source": "cluster",
+                    "photo_id": m["photo_id"],
+                    "thumb_url": f"/avatars/{m['avatar']}" if m.get("avatar") else "",
+                    "avatar_rel": m.get("avatar") or "",
+                    "has_face": True,
+                    "has_cloth": bool(m.get("cloth_vec")),
+                    "has_board": bool(m.get("board_vec")),
+                    "face_vec": m["vec"].tolist(),
+                    "cloth_vec": m.get("cloth_vec") or [],
+                    "board_vec": m.get("board_vec") or [],
+                    "created_at": time.time(),
+                }
+                for m in c["members"][:6]
+            ]
             conn.execute(
                 """
                 INSERT INTO students
-                (session_id, class_id, name, note, avatar_path, face_embeddings_json, cloth_embeddings_json, board_embeddings_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (session_id, class_id, name, note, avatar_path, face_embeddings_json, cloth_embeddings_json, board_embeddings_json, ref_items_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
                     default_class_id,
                     st_name,
-                    f"自动发现 ({len(c['bursts'])}组连拍)",
+                    f"出现于 {len(c['bursts'])} 组连拍",
                     rep["avatar"],
                     json.dumps(face_protos),
                     json.dumps(cloth_protos),
                     json.dumps(board_protos),
+                    json.dumps(ref_items),
                     time.time(),
                 ),
             )
@@ -1248,7 +1719,8 @@ def auto_classify_session(
     - 阶段 2：【冲浪板颜色 (权重 58%) + 防晒服外观 (权重 42%) + 课堂时间窗】联合匹配纯背影/水花遮脸连拍！
       * 彻底解决“整个俱乐部学员都穿同款黑色防晒服，全靠脚下不同颜色冲浪板区分人”的实战痛点。
     """
-    _get_models(progress_cb=lambda msg: progress_cb(0, 100, msg) if progress_cb else None)
+    ensure_profile_models(progress_cb=progress_cb)
+    _get_models()
 
     with get_conn() as conn:
         sess_row = conn.execute("SELECT scene_type FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -1294,6 +1766,7 @@ def auto_classify_session(
         f_list = [np.array(v, dtype=np.float32) for v in json.loads(st.get("face_embeddings_json") or "[]") if v]
         c_list = [np.array(v, dtype=np.float32) for v in json.loads(st.get("cloth_embeddings_json") or "[]") if v]
         b_list = [np.array(v, dtype=np.float32) for v in json.loads(st.get("board_embeddings_json") or "[]") if v]
+        r_list = [np.array(v, dtype=np.float32) for v in json.loads(st.get("reid_embeddings_json") or "[]") if v]
 
         snapshots: list[dict[str, Any]] = []
         # 初始档案中的静态原型作为无时间戳兜底先验 (weight 略低于海里带精确时间戳的实拍快照)
@@ -1329,6 +1802,7 @@ def auto_classify_session(
             "face_vecs": f_list,
             "cloth_vecs": c_list,
             "board_vecs": b_list,
+            "reid_vecs": r_list,
             "snapshots": snapshots,
             "learned_boards_to_persist": [],
             "timestamps": [],
@@ -1369,6 +1843,12 @@ def auto_classify_session(
         info["face_vecs"] or info["board_vecs"] or info["cloth_vecs"] for info in student_bank.values()
     ):
         raise ValueError("已创建的学员尚未绑定任何照片特征或冲浪板颜色，请先绑定代表照或设置板色！")
+
+    # 按当前激活的模型档位自适应设置人脸相似度阈值（128维 SFace vs 512维 AuraFace）
+    active_mprof = get_active_model_profile()
+    face_high_th = float(active_mprof["face_high_thresh"])
+    face_low_th = float(active_mprof["face_low_thresh"])
+    weak_face_th = float(active_mprof["weak_face_thresh"])
 
     def match_face_vec(vec: np.ndarray) -> tuple[int | None, float]:
         best_sid: int | None = None
@@ -1499,7 +1979,7 @@ def auto_classify_session(
                     sid, sim = match_face_vec(f_vec)
                     fn = f.get("bbox_norm") or [0, 0, 0.05, 0.05]
                     f_area = float(fn[2]) * float(fn[3])
-                    if sid is not None and sim >= FACE_LOW_THRESH:
+                    if sid is not None and sim >= face_low_th:
                         scored_faces_here.append((sim, sid, f, f_area))
                 # 付费学员优先于教练/工作人员占用画面标签名额（防止教练推板同框时把唯一名额从学员头上抢走）
                 scored_faces_here.sort(
@@ -1508,7 +1988,7 @@ def auto_classify_session(
                 )
 
                 primary_high_face_area = max(
-                    (fa for sim_v, _, _, fa in scored_faces_here if sim_v >= FACE_HIGH_THRESH),
+                    (fa for sim_v, _, _, fa in scored_faces_here if sim_v >= face_high_th),
                     default=0.0,
                 )
 
@@ -1518,13 +1998,13 @@ def auto_classify_session(
                         continue
                     # 若前景已有高置信度特写主角，抑制远处面积不足主角人脸 52% 的低置信度模糊小脸误入单人特写
                     if (
-                        sim < FACE_HIGH_THRESH
+                        sim < face_high_th
                         and primary_high_face_area > 0
                         and f_area < 0.52 * primary_high_face_area
                     ):
                         continue
                     added_sids_here.add(sid)
-                    if sim >= FACE_HIGH_THRESH:
+                    if sim >= face_high_th:
                         upsert_photo_tag(
                             session_id=session_id,
                             photo_id=pid_cur,
@@ -1563,7 +2043,7 @@ def auto_classify_session(
                                 }
                             )
 
-                    elif sim >= FACE_LOW_THRESH:
+                    elif sim >= face_low_th:
                         upsert_photo_tag(
                             session_id=session_id,
                             photo_id=pid_cur,
@@ -1730,10 +2210,10 @@ def auto_classify_session(
             rep_results = [analyzed_cache[i] for i in sorted(analyzed_cache.keys())]
             unmatched_bursts.append((bid, b_photos, rep_results))
 
-    # 将阶段一自动学到的冲浪板特征写回学员档案，方便前端展示“🏄×N”已学板色状态
+    # 将阶段一自动学到的冲浪板特征写回学员档案，标记为 auto_learned 以便用户可一键清理
     for sid, info in student_bank.items():
         for bv in info["learned_boards_to_persist"]:
-            append_student_embeddings(sid, board_vec=bv)
+            append_student_embeddings(sid, board_vec=bv, ref_source="auto_learned")
 
     # ============ 阶段二：时序分段板色 + 防晒服/下装 + 中途换板自适应豁免 联合背影匹配 ============
     board_swap_rescued_cnt = 0
@@ -1779,6 +2259,7 @@ def auto_classify_session(
 
             board_queries = [np.array(r["board_vec"], dtype=np.float32) for r in rep_results if r.get("board_vec")]
             cloth_queries = [np.array(r["cloth_vec"], dtype=np.float32) for r in rep_results if r.get("cloth_vec")]
+            reid_queries = [np.array(r["reid_vec"], dtype=np.float32) for r in rep_results if r.get("reid_vec")]
 
             # 收集本组未过人脸直认阈值的【多帧弱侧脸/湿发特征】（用于与板色+防晒服做跨模态联合投票捞回！）
             burst_weak_face_vecs: list[np.ndarray] = []
@@ -1830,13 +2311,27 @@ def auto_classify_session(
                 has_board_proto = any(s.get("board_vec") is not None for s in info["snapshots"])
                 has_board_match = bool(board_queries and has_board_proto)
                 has_cloth_match = bool(cloth_queries and info["cloth_vecs"])
+                has_reid_match = bool(reid_queries and info["reid_vecs"])
 
                 b_sim = calc_temporal_board_sim(info, board_queries, burst_ts) if has_board_match else 0.0
-                c_sim = (
+                c_sim_hist = (
                     max(cosine_sim(cq, cp) for cq in cloth_queries for cp in info["cloth_vecs"])
                     if has_cloth_match
                     else 0.0
                 )
+                r_sim = (
+                    max(cosine_sim(rq, rp) for rq in reid_queries for rp in info["reid_vecs"])
+                    if has_reid_match
+                    else 0.0
+                )
+                if has_reid_match and has_cloth_match:
+                    # OSNet 深度人体特征 (身形/发型/湿衣款式) 与颜色直方图强强融合
+                    c_sim = 0.62 * r_sim + 0.38 * c_sim_hist
+                elif has_reid_match:
+                    c_sim = r_sim
+                    has_cloth_match = True
+                else:
+                    c_sim = c_sim_hist
 
                 if burst_weak_face_vecs and info["face_vecs"]:
                     max_f_sim = max(cosine_sim(wv, pv) for wv in burst_weak_face_vecs for pv in info["face_vecs"])
@@ -1936,7 +2431,7 @@ def auto_classify_session(
                 _, same_frame_margin = best_same_frame_lead.get(top_wf_sid, (0.0, 0.0))
                 effective_margin = max(wf_margin, same_frame_margin)
                 if (
-                    top_wf_sim >= 0.295
+                    top_wf_sim >= weak_face_th
                     and (len(weak_face_ranking) == 1 or effective_margin >= 0.10)
                     and (top_wf_app >= 0.65 or top_wf_votes >= 3)
                 ):

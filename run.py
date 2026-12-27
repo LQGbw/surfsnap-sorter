@@ -35,7 +35,7 @@ def find_free_port(preferred: int = 18765) -> int:
 
 
 def launch_desktop_ui(url: str) -> None:
-    """优先使用 Windows 10/11 自带 Edge --app 模式打开无地址栏原生桌面窗口，回退默认浏览器。"""
+    """优先使用无地址栏原生桌面窗口模式打开工作台（Windows 用 Edge --app，macOS 用 Chrome/Edge --app），回退默认浏览器。"""
     time.sleep(0.9)
     if os.name == "nt":
         edge_candidates = [
@@ -45,6 +45,23 @@ def launch_desktop_ui(url: str) -> None:
         ]
         for exe in edge_candidates:
             if exe and os.path.exists(exe):
+                try:
+                    subprocess.Popen(
+                        [exe, f"--app={url}", "--window-size=1440,900"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return
+                except Exception:
+                    pass
+    elif sys.platform == "darwin":
+        mac_browsers = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ]
+        for exe in mac_browsers:
+            if os.path.exists(exe):
                 try:
                     subprocess.Popen(
                         [exe, f"--app={url}", "--window-size=1440,900"],

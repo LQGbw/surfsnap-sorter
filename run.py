@@ -89,7 +89,7 @@ def main() -> None:
     print("  提示: 请保持本服务运行，关闭窗口即可退出程序。")
     print("=" * 60, flush=True)
 
-    if os.environ.get("SURF_NO_BROWSER") != "1":
+    if os.environ.get("SURF_NO_BROWSER") != "1" and "--no-browser" not in sys.argv:
         threading.Thread(target=launch_desktop_ui, args=(url,), daemon=True).start()
 
     config = uvicorn.Config(

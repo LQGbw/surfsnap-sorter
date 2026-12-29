@@ -1567,6 +1567,8 @@ def auto_cluster_unknown_faces(
                     {
                         "photo_id": p["id"],
                         "burst_id": p["burst_id"],
+                        "capture_ts": float(p.get("capture_ts") or 0.0),
+                        "has_exif_ts": int(p.get("has_exif_ts", 1)),
                         "face_index": f_idx,
                         "vec": np.array(f["vec"], dtype=np.float32),
                         "cloth_vec": f.get("cloth_vec") or [],
@@ -1663,11 +1665,17 @@ def auto_cluster_unknown_faces(
         valid_clusters = (multi_two if existing_students else (multi_two or clusters))[:max_new_students]
 
     if not valid_clusters:
-        return {"created_students": 0, "faces_scanned": len(face_samples)}
+        prelim_res = (
+            auto_assign_preliminary_classes(session_id=session_id, force_reassign=False)
+            if default_class_id is None
+            else {"classes_created": 0, "students_assigned": 0}
+        )
+        return {"created_students": 0, "faces_scanned": len(face_samples), "preliminary_classes": prelim_res}
 
     created = 0
     existing_names = {str(st.get("name") or "").strip() for st in existing_students}
     next_num = len(existing_students) + 1
+    from datetime import datetime
     import time
     import uuid
 
@@ -1682,6 +1690,18 @@ def auto_cluster_unknown_faces(
             face_protos = [m["vec"].tolist() for m in c["members"][:6]]
             cloth_protos = [m["cloth_vec"] for m in c["members"][:6] if m["cloth_vec"]]
             board_protos = [m["board_vec"] for m in c["members"][:6] if m["board_vec"]]
+            exif_ts_vals = sorted(
+                float(m["capture_ts"])
+                for m in c["members"]
+                if m.get("has_exif_ts", 1) == 1 and float(m.get("capture_ts") or 0) > 0
+            )
+            if exif_ts_vals:
+                t0_str = datetime.fromtimestamp(exif_ts_vals[0]).strftime("%H:%M")
+                t1_str = datetime.fromtimestamp(exif_ts_vals[-1]).strftime("%H:%M")
+                span_lbl = t0_str if t0_str == t1_str else f"{t0_str}-{t1_str}"
+                st_note = f"{span_lbl} · {len(c['bursts'])}组连拍"
+            else:
+                st_note = f"出现于 {len(c['bursts'])} 组连拍"
             ref_items = [
                 {
                     "id": uuid.uuid4().hex[:10],
@@ -1709,7 +1729,7 @@ def auto_cluster_unknown_faces(
                     session_id,
                     default_class_id,
                     st_name,
-                    f"出现于 {len(c['bursts'])} 组连拍",
+                    st_note,
                     rep["avatar"],
                     json.dumps(face_protos),
                     json.dumps(cloth_protos),
@@ -1720,7 +1740,304 @@ def auto_cluster_unknown_faces(
             )
             created += 1
 
-    return {"created_students": created, "faces_scanned": len(face_samples)}
+    prelim_res = (
+        auto_assign_preliminary_classes(session_id=session_id, force_reassign=False)
+        if default_class_id is None
+        else {"classes_created": 0, "students_assigned": 0}
+    )
+    return {
+        "created_students": created,
+        "faces_scanned": len(face_samples),
+        "preliminary_classes": prelim_res,
+    }
+
+
+# ==================== 轻量按「拍摄时间 (+ 已识别教练)」自动标记场次 ====================
+
+PRELIM_CLASS_COLORS: list[str] = [
+    "#0ea5e9",
+    "#10b981",
+    "#f59e0b",
+    "#a855f7",
+    "#ec4899",
+    "#06b6d4",
+]
+
+
+def _period_label_for_hour(hour: int) -> str:
+    if hour < 9:
+        return "早场"
+    if hour < 12:
+        return "上午场"
+    if hour < 14:
+        return "中午场"
+    if hour < 18:
+        return "下午场"
+    return "傍晚场"
+
+
+def _format_slot_range(start_ts: float, end_ts: float) -> str:
+    from datetime import datetime
+
+    t0 = datetime.fromtimestamp(start_ts).strftime("%H:%M")
+    t1 = datetime.fromtimestamp(end_ts).strftime("%H:%M")
+    return t0 if t0 == t1 else f"{t0}-{t1}"
+
+
+def auto_assign_preliminary_classes(
+    session_id: int,
+    force_reassign: bool = False,
+) -> dict[str, Any]:
+    """
+    轻量场次标记（不折腾复杂分班推算）：
+    - 最终交付按客户个人发片，「班级/场次」仅用于辅助摄影师区分该发到哪个群；
+    - 若用户已自主创建了班级（且非强制重算），完全尊重用户自建班级；
+    - 否则直接按照片的【拍摄时间段】（停拍间隔 >= 40 分钟切分早/上午/下午场）自动归组；
+      若该时段或同框识别到了已标记的教练，顺带标上【时间 + 教练】。
+    """
+    from datetime import datetime
+    import time
+
+    with get_conn() as conn:
+        photos = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, capture_ts, has_exif_ts, burst_id, faces_json
+                FROM photos
+                WHERE session_id = ?
+                ORDER BY capture_ts ASC, id ASC
+                """,
+                (session_id,),
+            ).fetchall()
+        ]
+        students = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM students WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        ]
+        existing_classes = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM classes WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        ]
+        tag_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT photo_id, student_id FROM photo_tags WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+        ]
+
+    if not photos or not students:
+        return {"classes_created": 0, "students_assigned": 0}
+
+    # 若用户已经自主建了班级，绝不覆盖用户的自建班级
+    if not force_reassign and existing_classes:
+        return {"classes_created": 0, "students_assigned": 0}
+
+    photos_by_id = {int(p["id"]): p for p in photos}
+    students_by_id = {int(s["id"]): s for s in students}
+    is_staff_map = {
+        int(s["id"]): bool(s.get("is_staff")) or bool(infer_is_staff_by_name(s["name"]))
+        for s in students
+    }
+
+    face_low_th = float(get_active_model_profile()["face_low_thresh"])
+    face_bank = {
+        sid: [np.array(v, dtype=np.float32) for v in json.loads(st.get("face_embeddings_json") or "[]") if v]
+        for sid, st in students_by_id.items()
+    }
+
+    # 收集每个人物出现过的照片与连拍（直接用已有参考帧 + 缓存人脸，零额外推理耗时）
+    photo_people: dict[int, set[int]] = {}
+    for sid, st in students_by_id.items():
+        for ref in json.loads(st.get("ref_items_json") or "[]"):
+            r_pid = ref.get("photo_id")
+            if r_pid is not None and int(r_pid) in photos_by_id:
+                photo_people.setdefault(int(r_pid), set()).add(sid)
+    for tr in tag_rows:
+        pid, sid = int(tr["photo_id"]), int(tr["student_id"])
+        if pid in photos_by_id and sid in students_by_id:
+            photo_people.setdefault(pid, set()).add(sid)
+    for p in photos:
+        fj = p.get("faces_json") or "[]"
+        if fj == "[]":
+            continue
+        pid = int(p["id"])
+        for f in json.loads(fj):
+            fv = f.get("vec")
+            if not fv:
+                continue
+            f_arr = np.array(fv, dtype=np.float32)
+            best_sid, best_sim = None, -1.0
+            for sid, pvecs in face_bank.items():
+                if not pvecs:
+                    continue
+                sc = max(cosine_sim(f_arr, pv) for pv in pvecs)
+                if sc > best_sim:
+                    best_sim, best_sid = sc, sid
+            if best_sid is not None and best_sim >= face_low_th:
+                photo_people.setdefault(pid, set()).add(best_sid)
+
+    person_pids: dict[int, list[int]] = {sid: [] for sid in students_by_id}
+    burst_people: dict[int, set[int]] = {}
+    for pid, sids in photo_people.items():
+        bid = int(photos_by_id[pid]["burst_id"])
+        burst_people.setdefault(bid, set()).update(sids)
+        for sid in sids:
+            person_pids[sid].append(pid)
+
+    # 1) 直接按拍摄时间大间隔（>= 40 分钟）切分场次
+    exif_photos = [
+        p for p in photos if int(p.get("has_exif_ts", 1)) == 1 and float(p.get("capture_ts") or 0.0) > 0
+    ]
+    has_real_time = len(exif_photos) >= 1
+    SLOT_GAP_SEC = 40 * 60.0
+
+    slots: list[dict[str, Any]] = []
+    if has_real_time:
+        exif_photos.sort(key=lambda x: float(x["capture_ts"]))
+        segs: list[list[dict[str, Any]]] = [[exif_photos[0]]]
+        for p in exif_photos[1:]:
+            if float(p["capture_ts"]) - float(segs[-1][-1]["capture_ts"]) >= SLOT_GAP_SEC:
+                segs.append([p])
+            else:
+                segs[-1].append(p)
+        for seg in segs:
+            s_ts, e_ts = float(seg[0]["capture_ts"]), float(seg[-1]["capture_ts"])
+            mid_dt = datetime.fromtimestamp(0.5 * (s_ts + e_ts))
+            slots.append(
+                {
+                    "start_ts": s_ts,
+                    "end_ts": e_ts,
+                    "period": _period_label_for_hour(mid_dt.hour),
+                    "time_slot": _format_slot_range(s_ts, e_ts),
+                    "photo_ids": {int(x["id"]) for x in seg},
+                }
+            )
+    else:
+        slots.append({"start_ts": 0.0, "end_ts": 0.0, "period": "本批照片", "time_slot": "", "photo_ids": set(photos_by_id)})
+
+    paying_sids = [sid for sid in students_by_id if not is_staff_map[sid]]
+    staff_sids = [sid for sid in students_by_id if is_staff_map[sid]]
+
+    # 2) 每位客户按出镜照片落入对应拍摄时段
+    slot_students: dict[int, list[int]] = {i: [] for i in range(len(slots))}
+    for sid in paying_sids:
+        pids = person_pids.get(sid, [])
+        best_i = max(range(len(slots)), key=lambda i: sum(1 for pid in pids if pid in slots[i]["photo_ids"]))
+        slot_students[best_i].append(sid)
+
+    # 3) 生成「时间 (+ 识别到的教练)」轻量分组
+    planned: list[dict[str, Any]] = []
+    for i, sl in enumerate(slots):
+        stus = slot_students[i]
+        active_coaches = [cid for cid in staff_sids if any(pid in sl["photo_ids"] for pid in person_pids.get(cid, []))]
+        if not stus and (paying_sids or not active_coaches):
+            continue
+
+        if len(active_coaches) == 1:
+            c_only = active_coaches[0]
+            planned.append(
+                {
+                    "period": sl["period"],
+                    "time_slot": sl["time_slot"],
+                    "coach_ids": [c_only],
+                    "coach_name": students_by_id[c_only]["name"],
+                    "student_ids": stus,
+                }
+            )
+        elif len(active_coaches) >= 2 and stus:
+            # 同时间段若识别出多位教练：仅在学员与某教练直接同框/同连拍时归到该教练名下，其余直接留在时段组，不做强行猜测
+            by_coach: dict[int | None, list[int]] = {c: [] for c in active_coaches}
+            by_coach[None] = []
+            for s in stus:
+                best_c, best_hits = None, 0
+                for c in active_coaches:
+                    hits = sum(
+                        2
+                        for pid in person_pids.get(s, [])
+                        if pid in sl["photo_ids"] and c in photo_people.get(pid, set())
+                    ) + sum(
+                        1
+                        for b_sids in burst_people.values()
+                        if s in b_sids and c in b_sids
+                    )
+                    if hits > best_hits:
+                        best_hits, best_c = hits, c
+                by_coach[best_c].append(s)
+
+            for c in active_coaches:
+                if by_coach[c]:
+                    planned.append(
+                        {
+                            "period": sl["period"],
+                            "time_slot": sl["time_slot"],
+                            "coach_ids": [c],
+                            "coach_name": students_by_id[c]["name"],
+                            "student_ids": by_coach[c],
+                        }
+                    )
+            if by_coach[None]:
+                planned.append(
+                    {
+                        "period": sl["period"],
+                        "time_slot": sl["time_slot"],
+                        "coach_ids": [],
+                        "coach_name": "",
+                        "student_ids": by_coach[None],
+                    }
+                )
+        else:
+            planned.append(
+                {
+                    "period": sl["period"],
+                    "time_slot": sl["time_slot"],
+                    "coach_ids": [],
+                    "coach_name": "",
+                    "student_ids": stus,
+                }
+            )
+
+    if not planned:
+        return {"classes_created": 0, "students_assigned": 0}
+
+    period_totals: dict[str, int] = {}
+    for pc in planned:
+        period_totals[pc["period"]] = period_totals.get(pc["period"], 0) + 1
+    period_seq: dict[str, int] = {}
+    coach_cls_map: dict[int, list[int]] = {}
+    assigned_cnt = 0
+
+    with get_conn() as conn:
+        conn.execute("UPDATE students SET class_id = NULL WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM classes WHERE session_id = ?", (session_id,))
+        for idx, pc in enumerate(planned):
+            p_lbl = pc["period"]
+            period_seq[p_lbl] = period_seq.get(p_lbl, 0) + 1
+            cls_name = p_lbl if period_totals[p_lbl] == 1 else f"{p_lbl}{period_seq[p_lbl]}"
+            color = PRELIM_CLASS_COLORS[idx % len(PRELIM_CLASS_COLORS)]
+            cur = conn.execute(
+                "INSERT INTO classes (session_id, name, coach_name, time_slot, color, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, cls_name, pc["coach_name"], pc["time_slot"], color, time.time()),
+            )
+            cid_new = int(cur.lastrowid)
+            for sid in pc["student_ids"]:
+                conn.execute("UPDATE students SET class_id = ? WHERE id = ?", (cid_new, sid))
+                assigned_cnt += 1
+            for c_sid in pc["coach_ids"]:
+                coach_cls_map.setdefault(c_sid, []).append(cid_new)
+
+        for c_sid, cids in coach_cls_map.items():
+            if len(cids) == 1:
+                conn.execute("UPDATE students SET class_id = ? WHERE id = ?", (cids[0], c_sid))
+
+    return {"classes_created": len(planned), "students_assigned": assigned_cnt}
 
 
 # ==================== 核心四重信号联合分类（人脸 + 连拍传播 + 冲浪板颜色 + 防晒服） ====================
@@ -1895,6 +2212,7 @@ def auto_classify_session(
     burst_prop_cnt = 0
     board_cloth_match_cnt = 0
     ai_inferred_frames = 0
+    has_paying_students_global = any(not inf["is_staff"] for inf in student_bank.values())
 
     # ============ 阶段一：连拍抽帧人脸识别 + 自动跨帧学习冲浪板颜色 ============
     for b_idx, (bid, b_photos) in enumerate(bursts.items(), start=1):
@@ -2185,6 +2503,9 @@ def auto_classify_session(
                         break
                     if sid in direct_on_frame:
                         continue
+                    # 教练推板防误传：若本组仅拍到教练推板正脸，绝不把教练标签跨帧硬塞给后面教练已出画的学员单人滑行照
+                    if has_paying_students_global and student_bank[sid]["is_staff"]:
+                        continue
                     upsert_photo_tag(
                         session_id=session_id,
                         photo_id=pid,
@@ -2218,6 +2539,8 @@ def auto_classify_session(
                         break
                     if sid in direct_on_frame:
                         continue
+                    if has_paying_students_global and student_bank[sid]["is_staff"]:
+                        continue
                     upsert_photo_tag(
                         session_id=session_id,
                         photo_id=pid,
@@ -2228,9 +2551,31 @@ def auto_classify_session(
                     )
                     burst_prop_cnt += 1
                     slots_left -= 1
-        else:
+
+        # 教练推板起乘连拍捞回：若本组只认出了教练的脸、尚未认出任何付费学员的脸（如前2张教练推板露脸+学员趴板背影，后5张学员单人踩板滑走背影），
+        # 将仍有空余名额的帧送入阶段二按【板色 + 防晒服】继续找回该道浪的归属学员！
+        has_paying_face_in_burst = any(
+            not student_bank[s]["is_staff"] for s in burst_high_students
+        ) or any(
+            not student_bank[s]["is_staff"] for s in burst_low_students
+        )
+        if not burst_high_students and not burst_low_students:
             rep_results = [analyzed_cache[i] for i in sorted(analyzed_cache.keys())]
             unmatched_bursts.append((bid, b_photos, rep_results))
+        elif has_paying_students_global and not has_paying_face_in_burst:
+            open_photos: list[dict[str, Any]] = []
+            open_reps: list[dict[str, Any]] = []
+            for idx, p in enumerate(b_photos):
+                direct_on_frame = frame_direct_matches.get(idx, {})
+                person_cap = get_frame_person_cap(analyzed_cache[idx]) if idx in analyzed_cache else 1
+                if len(direct_on_frame) < person_cap:
+                    open_photos.append(p)
+                    if idx in analyzed_cache and not direct_on_frame:
+                        open_reps.append(analyzed_cache[idx])
+            if open_photos:
+                if not open_reps:
+                    open_reps = [analyzed_cache[i] for i in sorted(analyzed_cache.keys())]
+                unmatched_bursts.append((bid, open_photos, open_reps))
 
     # 将阶段一自动学到的冲浪板特征写回学员档案，标记为 auto_learned 以便用户可一键清理
     for sid, info in student_bank.items():
@@ -2370,14 +2715,16 @@ def auto_classify_session(
                 if not has_board_match and not has_cloth_match:
                     continue
 
-                # 课堂活跃时间窗修正
+                # 课堂活跃时间窗修正（全天多场次跟拍时防止上午黑衣/黄板误抢下午学员背影连拍）
                 tr = student_time_ranges.get(sid)
                 time_adj = 0.0
                 if tr is not None:
                     if tr[0] - 1800 <= burst_ts <= tr[1] + 1800:
                         time_adj = 0.02
                     elif min(abs(burst_ts - tr[0]), abs(burst_ts - tr[1])) > 2.5 * 3600:
-                        time_adj = -0.07
+                        time_adj = -0.09
+                    elif min(abs(burst_ts - tr[0]), abs(burst_ts - tr[1])) > 1.2 * 3600:
+                        time_adj = -0.06
 
                 if has_cloth_match:
                     pure_cloth_ranking.append((c_sim + time_adj, sid))

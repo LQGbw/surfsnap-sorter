@@ -537,7 +537,8 @@ async function submitClass() {
   if (!name && coach_name) name = `${coach_name}课堂`;
   if (!name) return showToast("请填写教练姓名或课堂名称");
 
-  const color = CLASS_COLORS[state.classes.length % CLASS_COLORS.length];
+  const existingCls = cid ? state.classes.find((x) => x.id === Number(cid)) : null;
+  const color = (existingCls && existingCls.color) || CLASS_COLORS[state.classes.length % CLASS_COLORS.length];
   try {
     if (cid) {
       await api(`/api/classes/${cid}`, "PUT", { name, coach_name, time_slot, color });
@@ -546,6 +547,7 @@ async function submitClass() {
     }
     closeModal("classModal");
     await loadSession(state.sessionId, true);
+    renderRoleVerifyGrid();
   } catch (err) {
     showToast(err.message);
   }
@@ -1313,8 +1315,10 @@ async function runAutoCluster() {
     const res = await waitJob(job_id, "✨ 正在扫描面孔...");
     await loadSession(state.sessionId, false);
     _pendingClusterCanCancel = Number(res.created_students || 0) > 0;
+    const autoClsCnt = Number((res.preliminary_classes && res.preliminary_classes.classes_created) || 0);
     if (_pendingClusterCanCancel) {
-      showToast(`新发现 ${res.created_students} 位人物，可核对采用或一键取消本次认人`, 3800);
+      const clsHint = autoClsCnt > 0 ? `，已初步分为 ${autoClsCnt} 个班` : "";
+      showToast(`新发现 ${res.created_students} 位人物${clsHint}，可核对采用或一键取消本次认人`, 4200);
     } else {
       showToast("未发现更多新人物，已打开当前人物列表", 3000);
     }
@@ -2926,67 +2930,162 @@ async function importClubCoachesNow() {
   }
 }
 
+async function runAutoGroupClassesNow() {
+  if (!state.sessionId) return;
+  try {
+    const res = await api(`/api/sessions/${state.sessionId}/auto-group-classes`, "POST");
+    await loadSession(state.sessionId, true);
+    renderRoleVerifyGrid();
+    if (res.classes_created > 0) {
+      showToast(
+        `🪄 已自动初步分为 ${res.classes_created} 个课堂（共归班 ${res.students_assigned} 位学员，可点撤销回退）`,
+        4000
+      );
+    } else {
+      showToast("当前暂无可分班的人物记录", 3200);
+    }
+  } catch (err) {
+    showToast("自动分班失败: " + err.message, 4000);
+  }
+}
+
+function _renderSingleVerifyCardHtml(s, clsOpts, boardOpts) {
+  const refs = (s.references || []).slice(0, 6);
+  const refHtml = refs.length
+    ? refs
+        .map(
+          (r) => `
+        <div style="position:relative; width:42px; height:42px; border-radius:5px; overflow:hidden; border:1px solid var(--border); background:#0f172a; cursor:pointer;" onclick="openAvatarZoomModal(${s.id})" title="点击放大看全身原图">
+          ${r.thumb_url ? `<img src="${escapeHtml(r.thumb_url)}" style="width:100%; height:100%; object-fit:cover;" />` : `<span style="font-size:10px; color:#64748b;">特征</span>`}
+          <button onclick="event.stopPropagation(); deleteStudentRefAnchor(${s.id}, '${escapeHtml(r.id)}', false)" title="剔除此参考图" style="position:absolute; top:0; right:0; width:14px; height:14px; border:none; background:rgba(239,68,68,0.88); color:#fff; font-size:9px; cursor:pointer; line-height:1;">×</button>
+        </div>`
+        )
+        .join("")
+    : `<span style="font-size:11px; color:#64748b;">无参考图</span>`;
+
+  const timeBadge = s.active_time_span
+    ? `<span style="font-size:10.5px; color:#94a3b8; white-space:nowrap;" title="该人物在卡内的出镜时间段">🕒 ${escapeHtml(s.active_time_span)}</span>`
+    : "";
+
+  return `
+    <div style="background:var(--bg-app); border:1px solid ${s.is_staff ? "rgba(245,158,11,0.55)" : "var(--border)"}; border-radius:9px; padding:10px; display:flex; flex-direction:column; gap:8px;">
+      <div style="display:flex; gap:10px; align-items:center;">
+        <img src="${escapeHtml(s.avatar_url || s.best_photo_url || "")}" onclick="openAvatarZoomModal(${s.id})" title="点击放大查看全身原图" style="width:52px; height:52px; border-radius:8px; object-fit:cover; background:#1e293b; cursor:pointer; flex-shrink:0;" />
+        <div style="flex:1; min-width:0; display:flex; flex-direction:column; gap:5px;">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <input class="input" style="padding:4px 7px; font-size:13px; font-weight:700; flex:1; min-width:0;" value="${escapeHtml(s.name)}" onchange="quickUpdateVerifyStudent(${s.id}, {name: this.value})" />
+            ${timeBadge}
+          </div>
+          <div style="display:flex; gap:5px;">
+            <select class="select" style="padding:3px 5px; font-size:11.5px; flex:1;" onchange="quickUpdateVerifyStudent(${s.id}, {class_id: this.value ? Number(this.value) : null})">
+              ${clsOpts.replace(`value="${s.class_id || ""}"`, `value="${s.class_id || ""}" selected`)}
+            </select>
+            <select class="select" style="padding:3px 5px; font-size:11.5px; width:96px; flex-shrink:0;" onchange="quickUpdateVerifyStudent(${s.id}, {board_color: this.value})">
+              ${boardOpts.replace(`value="${s.board_color || ""}"`, `value="${s.board_color || ""}" selected`)}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center;">
+        ${refHtml}
+      </div>
+
+      <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border); padding-top:7px; gap:6px; flex-wrap:wrap;">
+        <label style="display:inline-flex; align-items:center; gap:4px; font-size:12px; color:${s.is_staff ? "#fde68a" : "#cbd5e1"}; cursor:pointer;">
+          <input type="checkbox" ${s.is_staff ? "checked" : ""} onchange="quickUpdateVerifyStudent(${s.id}, {is_staff: this.checked})" />
+          🧢 教练
+        </label>
+        <div style="display:flex; gap:5px;">
+          <button class="btn btn-sm" style="padding:2px 7px; font-size:11px; border-color:#f59e0b; color:#fde68a;" onclick="saveVerifyStudentAsClubCoach(${s.id})" title="存为常驻教练，以后导卡自动识别">存常驻</button>
+          <button class="btn btn-sm" style="padding:2px 7px; font-size:11px; color:#fca5a5;" onclick="deleteVerifyNoiseStudent(${s.id}, '${escapeHtml(s.name)}')" title="删除该人物">删除</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderRoleVerifyGrid() {
   const grid = document.getElementById("roleVerifyGrid");
   if (!grid) return;
   if (!state.students.length) {
-    grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:30px; color:#94a3b8;">当前还没有角色，请先点击「✨ 自动发现人物」或在左侧添加学员。</div>`;
+    grid.innerHTML = `<div style="text-align:center; padding:30px; color:#94a3b8;">当前还没有角色，请先点击「✨ 认人」或在左侧添加学员。</div>`;
     return;
   }
 
-  const clsOpts = buildClassSelectOptionsHtml("-- 未分班 --");
-  const boardOpts = buildBoardColorOptionsHtml("-- 自动识别板色 --");
+  const clsOpts = buildClassSelectOptionsHtml("未分班");
+  const boardOpts = buildBoardColorOptionsHtml("自动识板色");
 
-  grid.innerHTML = state.students
-    .map((s) => {
-      const refs = (s.references || []).slice(0, 6);
-      const refHtml = refs.length
-        ? refs
-            .map(
-              (r) => `
-            <div style="position:relative; width:42px; height:42px; border-radius:5px; overflow:hidden; border:1px solid var(--border); background:#0f172a; cursor:pointer;" onclick="openAvatarZoomModal(${s.id})" title="点击放大看全身原图">
-              ${r.thumb_url ? `<img src="${escapeHtml(r.thumb_url)}" style="width:100%; height:100%; object-fit:cover;" />` : `<span style="font-size:10px; color:#64748b;">特征</span>`}
-              <button onclick="event.stopPropagation(); deleteStudentRefAnchor(${s.id}, '${escapeHtml(r.id)}', false)" title="剔除此参考图" style="position:absolute; top:0; right:0; width:14px; height:14px; border:none; background:rgba(239,68,68,0.88); color:#fff; font-size:9px; cursor:pointer; line-height:1;">×</button>
-            </div>`
-            )
-            .join("")
-        : `<span style="font-size:11px; color:#64748b;">无参考图</span>`;
+  if (!state.classes.length) {
+    const sortedAll = [...state.students].sort((a, b) => Number(Boolean(b.is_staff)) - Number(Boolean(a.is_staff)));
+    grid.innerHTML = `<div class="rv-cards-grid">${sortedAll
+      .map((s) => _renderSingleVerifyCardHtml(s, clsOpts, boardOpts))
+      .join("")}</div>`;
+    return;
+  }
 
-      return `
-        <div style="background:var(--bg-app); border:1px solid ${s.is_staff ? "rgba(245,158,11,0.55)" : "var(--border)"}; border-radius:9px; padding:10px; display:flex; flex-direction:column; gap:8px;">
-          <div style="display:flex; gap:10px; align-items:center;">
-            <img src="${escapeHtml(s.avatar_url || s.best_photo_url || "")}" onclick="openAvatarZoomModal(${s.id})" title="点击放大查看全身原图" style="width:52px; height:52px; border-radius:8px; object-fit:cover; background:#1e293b; cursor:pointer; flex-shrink:0;" />
-            <div style="flex:1; min-width:0; display:flex; flex-direction:column; gap:5px;">
-              <input class="input" style="padding:4px 7px; font-size:13px; font-weight:700;" value="${escapeHtml(s.name)}" onchange="quickUpdateVerifyStudent(${s.id}, {name: this.value})" />
-              <div style="display:flex; gap:5px;">
-                <select class="select" style="padding:3px 5px; font-size:11.5px; flex:1;" onchange="quickUpdateVerifyStudent(${s.id}, {class_id: this.value ? Number(this.value) : null})">
-                  ${clsOpts.replace(`value="${s.class_id || ""}"`, `value="${s.class_id || ""}" selected`)}
-                </select>
-                <select class="select" style="padding:3px 5px; font-size:11.5px; width:108px;" onchange="quickUpdateVerifyStudent(${s.id}, {board_color: this.value})">
-                  ${boardOpts.replace(`value="${s.board_color || ""}"`, `value="${s.board_color || ""}" selected`)}
-                </select>
-              </div>
-            </div>
+  const byClass = new Map();
+  for (const c of state.classes) byClass.set(c.id, []);
+  const unassigned = [];
+  for (const s of state.students) {
+    if (s.class_id && byClass.has(s.class_id)) {
+      byClass.get(s.class_id).push(s);
+    } else {
+      unassigned.push(s);
+    }
+  }
+
+  let sectionsHtml = "";
+  for (const c of state.classes) {
+    const members = (byClass.get(c.id) || []).sort(
+      (a, b) => Number(Boolean(b.is_staff)) - Number(Boolean(a.is_staff))
+    );
+    const titleParts = [c.time_slot, c.coach_name ? `🧢 ${c.coach_name}` : "", c.name].filter(Boolean);
+    const headerTitle = titleParts.join(" · ");
+    sectionsHtml += `
+      <div class="rv-class-section" style="border-left:3px solid ${escapeHtml(c.color || "#0ea5e9")};">
+        <div class="rv-class-header">
+          <div style="display:flex; align-items:center; gap:7px; min-width:0;">
+            <span class="class-dot" style="background:${escapeHtml(c.color || "#0ea5e9")};"></span>
+            <strong style="color:#f1f5f9;">${escapeHtml(headerTitle)}</strong>
+            <span class="badge">${members.length}人</span>
           </div>
+          <button class="btn btn-sm" style="padding:2px 8px; font-size:11px;" onclick="openClassModal(${c.id})" title="修改课堂名称、时间段或教练">✎ 编辑课堂</button>
+        </div>
+        ${
+          members.length
+            ? `<div class="rv-cards-grid">${members
+                .map((s) => _renderSingleVerifyCardHtml(s, clsOpts, boardOpts))
+                .join("")}</div>`
+            : `<div style="font-size:11.5px; color:#64748b; padding:4px 6px;">该课堂暂无人物（可在下方卡片下拉框选入此课堂）</div>`
+        }
+      </div>
+    `;
+  }
 
-          <div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center;">
-            ${refHtml}
-          </div>
-
-          <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border); padding-top:7px; gap:6px; flex-wrap:wrap;">
-            <label style="display:inline-flex; align-items:center; gap:4px; font-size:12px; color:${s.is_staff ? "#fde68a" : "#cbd5e1"}; cursor:pointer;">
-              <input type="checkbox" ${s.is_staff ? "checked" : ""} onchange="quickUpdateVerifyStudent(${s.id}, {is_staff: this.checked})" />
-              🧢 教练
-            </label>
-            <div style="display:flex; gap:5px;">
-              <button class="btn btn-sm" style="padding:2px 7px; font-size:11px; border-color:#f59e0b; color:#fde68a;" onclick="saveVerifyStudentAsClubCoach(${s.id})" title="存为常驻教练，以后导卡自动识别">存常驻</button>
-              <button class="btn btn-sm" style="padding:2px 7px; font-size:11px; color:#fca5a5;" onclick="deleteVerifyNoiseStudent(${s.id}, '${escapeHtml(s.name)}')" title="删除该人物">删除</button>
-            </div>
+  if (unassigned.length > 0) {
+    const allStaff = unassigned.every((x) => Boolean(x.is_staff));
+    const uTitle = allStaff ? "🧢 跨场次 / 未归班教练" : "未分班人物";
+    const sortedU = [...unassigned].sort(
+      (a, b) => Number(Boolean(b.is_staff)) - Number(Boolean(a.is_staff))
+    );
+    sectionsHtml += `
+      <div class="rv-class-section" style="border-left:3px solid #64748b;">
+        <div class="rv-class-header">
+          <div style="display:flex; align-items:center; gap:7px;">
+            <span class="class-dot" style="background:#64748b;"></span>
+            <strong style="color:#cbd5e1;">${uTitle}</strong>
+            <span class="badge">${sortedU.length}人</span>
           </div>
         </div>
-      `;
-    })
-    .join("");
+        <div class="rv-cards-grid">
+          ${sortedU.map((s) => _renderSingleVerifyCardHtml(s, clsOpts, boardOpts)).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  grid.innerHTML = sectionsHtml;
 }
 
 async function quickUpdateVerifyStudent(studentId, patch) {

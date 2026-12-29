@@ -21,7 +21,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.ai_engine import cosine_sim, get_models_overview, save_model_config
+from app.ai_engine import auto_assign_preliminary_classes, cosine_sim, get_models_overview, save_model_config
 from app.auth_service import get_machine_info
 from app.cloud_ai import _load_cjk_font
 from app.database import (
@@ -156,13 +156,17 @@ def run_upgrade_tests() -> None:
 
         print("[3/4] 测试本地 AI 模型选型与跨维度安全比对...")
         ov0 = get_models_overview()
+        orig_prof = ov0["active_profile"]
+        orig_hw = bool(ov0["use_hw_accel"])
+        orig_osnet = bool(ov0["enable_osnet_reid"])
         assert len(ov0["profiles"]) >= 2
         assert cosine_sim(np.ones(128, dtype=np.float32), np.ones(512, dtype=np.float32)) == 0.0
         ov_pro = save_model_config("pro_accurate", use_hw_accel=True)
         assert ov_pro["active_profile"] == "pro_accurate"
         ov_back = save_model_config("fast_light", use_hw_accel=True)
         assert ov_back["active_profile"] == "fast_light"
-        print(f"  -> 模型档位切换 & 硬件后端 ({ov_back['available_providers']}) 验证通过")
+        save_model_config(orig_prof, use_hw_accel=orig_hw, enable_osnet_reid=orig_osnet)
+        print(f"  -> 模型档位切换 & 硬件后端 ({ov_back['available_providers']}) 验证通过 (已恢复 {orig_prof})")
 
         print("[4/4] 测试两段式角色核对、教练 Bug 修复、参考图剔除与常驻教练库...")
         assert ClusterRequest().auto_classify_after is False, "默认聚类后应停下来供人工校验角色！"
@@ -214,11 +218,11 @@ def run_upgrade_tests() -> None:
         assert len(list(Path(exp["export_root"]).rglob("P1000001.xmp"))) == 1, "RAW 导出未顺带拷贝 .xmp 伴侣文件！"
         print("  -> 角色参考图精细剔除、常驻教练库、RAW+.xmp 伴侣导出全部通过！")
 
-        # [5/5] 测试 OSNet 开关、无 EXIF 防串组、毫秒 EXIF 改名 RAW+JPG 自动去重与默认原样分类导出
-        print("[5/5] 测试 OSNet 配置开关、无 EXIF 隔离防串组与改名 RAW+JPG 毫秒去重...")
-        ov_os = save_model_config("fast_light", use_hw_accel=True, enable_osnet_reid=True)
+        # [5/6] 测试 OSNet 开关、无 EXIF 防串组、毫秒 EXIF 改名 RAW+JPG 自动去重与默认原样分类导出
+        print("[5/6] 测试 OSNet 配置开关、无 EXIF 隔离防串组与改名 RAW+JPG 毫秒去重...")
+        ov_os = save_model_config(orig_prof, use_hw_accel=orig_hw, enable_osnet_reid=True)
         assert ov_os["enable_osnet_reid"] is True
-        save_model_config("fast_light", use_hw_accel=True, enable_osnet_reid=False)
+        save_model_config(orig_prof, use_hw_accel=orig_hw, enable_osnet_reid=orig_osnet)
 
         tmp2 = Path(tempfile.mkdtemp(prefix="surf_batch2_test_"))
         sid2 = None
@@ -244,6 +248,87 @@ def run_upgrade_tests() -> None:
                 with get_conn() as conn:
                     conn.execute("DELETE FROM sessions WHERE id = ?", (sid2,))
             shutil.rmtree(tmp2, ignore_errors=True)
+
+        # [6/6] 测试按「拍摄时间 (+ 识别到的教练)」轻量场次标记 & 保留用户自主建班
+        print("[6/6] 测试轻量拍摄时间(+教练)场次标记 & 用户自主建班保护...")
+        import json as _json
+        from datetime import datetime as _dt
+
+        sid3 = None
+        try:
+            with get_conn() as conn:
+                sid3 = int(
+                    conn.execute(
+                        "INSERT INTO sessions (name, source_dir, session_date, photo_count, burst_count, created_at) VALUES ('全天时段标记测试', '/tmp', '2026-12-28', 4, 4, 1)"
+                    ).lastrowid
+                )
+
+                def _ins_photo(stem: str, dt_s: str, bid: int, fvecs: list[list[float]]) -> int:
+                    ts_v = _dt.strptime(dt_s, "%Y-%m-%d %H:%M:%S").timestamp()
+                    faces_payload = [{"vec": v, "score": 0.92, "bbox": [10, 10, 80, 80]} for v in fvecs]
+                    return int(
+                        conn.execute(
+                            """
+                            INSERT INTO photos
+                            (session_id, stem, folder_rel, jpg_path, raw_path, thumb_path, capture_ts, capture_str, has_exif_ts, burst_id, burst_index, burst_size, width, height, ai_processed, faces_json)
+                            VALUES (?, ?, '', '', '', '', ?, ?, 1, ?, 0, 1, 800, 600, 1, ?)
+                            """,
+                            (sid3, stem, ts_v, dt_s, bid, _json.dumps(faces_payload)),
+                        ).lastrowid
+                    )
+
+                dim = 512 if orig_prof == "pro_accurate" else 128
+                eye_vecs = []
+                for k in range(6):
+                    v = [0.0] * dim
+                    v[k] = 1.0
+                    eye_vecs.append(v)
+
+                v_ca, v_s1, v_s2, v_s3, v_off, _ = eye_vecs
+
+                # 上午场 (09:15~09:35, 含阿强教练) + 下午场 (15:00~15:20, 无教练仅按拍摄时间标记)
+                _ins_photo("AM_1", "2026-12-28 09:15:00", 1, [v_ca, v_s1])
+                _ins_photo("AM_2", "2026-12-28 09:35:00", 2, [v_s2])
+                _ins_photo("PM_1", "2026-12-28 15:00:00", 3, [v_s3])
+
+                def _ins_person(name: str, is_staff: int, vec: list[float]) -> int:
+                    return int(
+                        conn.execute(
+                            "INSERT INTO students (session_id, name, is_staff, face_embeddings_json, created_at) VALUES (?, ?, ?, ?, 1)",
+                            (sid3, name, is_staff, _json.dumps([vec])),
+                        ).lastrowid
+                    )
+
+                _ins_person("阿强教练", 1, v_ca)
+                id_s1 = _ins_person("客户A", 0, v_s1)
+                id_s2 = _ins_person("客户B", 0, v_s2)
+                id_s3 = _ins_person("客户C", 0, v_s3)
+                _ins_person("休息教练", 1, v_off)
+
+            res_cls = auto_assign_preliminary_classes(sid3, force_reassign=True)
+            assert res_cls["classes_created"] == 2 and res_cls["students_assigned"] == 3, f"预期上午+下午 2 个时段，实际: {res_cls}"
+
+            with get_conn() as conn:
+                stu_cls = {
+                    int(r["id"]): r["class_id"]
+                    for r in conn.execute("SELECT id, class_id FROM students WHERE session_id = ?", (sid3,)).fetchall()
+                }
+                cls_rows = {
+                    int(r["id"]): dict(r)
+                    for r in conn.execute("SELECT * FROM classes WHERE session_id = ?", (sid3,)).fetchall()
+                }
+
+            assert stu_cls[id_s1] == stu_cls[id_s2] and stu_cls[id_s1] != stu_cls[id_s3]
+            assert cls_rows[stu_cls[id_s1]]["coach_name"] == "阿强教练"
+            assert cls_rows[stu_cls[id_s3]]["time_slot"] == "15:00"
+            # 用户已有自建班级时，非强制调用绝不覆盖用户自建班级
+            res_keep = auto_assign_preliminary_classes(sid3, force_reassign=False)
+            assert res_keep["classes_created"] == 0
+            print("  -> 轻量拍摄时间(+教练)标记 & 用户自主建班保护 100% 验证通过！")
+        finally:
+            if sid3 is not None:
+                with get_conn() as conn:
+                    conn.execute("DELETE FROM sessions WHERE id = ?", (sid3,))
     finally:
         if session_id is not None:
             with get_conn() as conn:
@@ -253,7 +338,7 @@ def run_upgrade_tests() -> None:
         save_model_config("pro_accurate", use_hw_accel=True, enable_osnet_reid=True)
         shutil.rmtree(tmp, ignore_errors=True)
 
-    print("\n✅ 全部 5 项升级专项测试 100% 通过！")
+    print("\n✅ 全部 6 项升级专项测试 100% 通过！")
 
 
 if __name__ == "__main__":

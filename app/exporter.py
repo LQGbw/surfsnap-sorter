@@ -370,15 +370,24 @@ def export_session_packages(
         if cls_info:
             parts = [p for p in (cls_info.get("time_slot"), cls_info.get("coach_name"), cls_info.get("name")) if p]
             cls_folder_title = sanitize_filename("_".join(parts) if parts else cls_info["name"])
-            coach_display = cls_info.get("coach_name") or cls_info["name"]
+            coach_display = cls_info.get("coach_name") or "-"
             class_display = cls_info["name"]
         else:
-            cls_folder_title = "Unassigned_Group" if is_en else "未分配课堂"
+            # 未手动分班时：直接按该客户照片的实际拍摄时间段归档（方便看时间发对应微信群，不再生成生硬的“未分配课堂”）
+            exif_ts = [float(p["capture_ts"]) for p in plist if int(p.get("has_exif_ts", 1)) == 1 and float(p.get("capture_ts") or 0) > 0]
+            if exif_ts:
+                t0_dt = datetime.fromtimestamp(min(exif_ts))
+                t1_dt = datetime.fromtimestamp(max(exif_ts))
+                span = t0_dt.strftime("%H.%M") if t0_dt.strftime("%H:%M") == t1_dt.strftime("%H:%M") else f"{t0_dt.strftime('%H.%M')}-{t1_dt.strftime('%H.%M')}"
+                cls_folder_title = sanitize_filename(f"{span}_TimeSlot" if is_en else f"{span}_时段")
+                class_display = span
+            else:
+                cls_folder_title = ""
+                class_display = "-"
             coach_display = "-"
-            class_display = "Unassigned" if is_en else "未分配课堂"
 
         st_folder_title = sanitize_filename(st["name"])
-        student_dir = export_root / cls_folder_title / st_folder_title
+        student_dir = (export_root / cls_folder_title / st_folder_title) if cls_folder_title else (export_root / st_folder_title)
         os.makedirs(student_dir, exist_ok=True)
 
         for p in plist:

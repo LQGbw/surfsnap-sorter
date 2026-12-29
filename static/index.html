@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>冲浪课程智能人像分片助手</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261227l" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261229a" />
 </head>
 <body>
   <!-- 全局顶部栏（品牌 + 账号/语言） -->
@@ -173,7 +173,7 @@
           <div class="steps-cards" style="grid-template-columns: repeat(3, minmax(190px, 1fr)); max-width: 740px;">
             <div class="step-card">
               <h4 data-i18n="empty_s1_t">① 选择照片并自动认人</h4>
-              <p data-i18n="empty_s1_p">选择相机卡或文件夹后自动发现本场人物，并在核对台标好教练与学员。</p>
+              <p data-i18n="empty_s1_p">选择相机卡或文件夹后自动发现人物、按拍摄时间标记场次，也可自主建班。</p>
             </div>
             <div class="step-card">
               <h4 data-i18n="empty_s2_t">② 一键自动分类</h4>
@@ -181,7 +181,7 @@
             </div>
             <div class="step-card">
               <h4 data-i18n="empty_s3_t">③ 按文件夹导出</h4>
-              <p data-i18n="empty_s3_p">按“教练课堂 / 学员姓名”原样整理好，直接同步网盘发给学员。</p>
+              <p data-i18n="empty_s3_p">按客户整理好个人照片包（附带拍摄时间/教练标记），方便直接发到对应群。</p>
             </div>
           </div>
           <button class="btn btn-primary" style="padding:10px 24px; font-size:14px;" onclick="openScanModal()" data-i18n="empty_cta">
@@ -437,6 +437,11 @@
             </select>
           </div>
         </div>
+        <label style="display:inline-flex; align-items:center; gap:6px; font-size:13px; cursor:pointer; padding:2px 0;">
+          <input type="checkbox" id="chkExportStaffFolders" />
+          <span data-i18n="export_chk_staff">同时导出教练个人文件夹</span>
+          <span class="help-tip" onclick="event.preventDefault(); event.stopPropagation();" data-tip="默认不勾：教练与学员的同框照已保留在学员文件夹中；若想给教练本人也留一份照片可勾选">!</span>
+        </label>
         <details class="adv-collapse">
           <summary>▸ 更多导出选项</summary>
           <div class="adv-collapse-body">
@@ -453,11 +458,6 @@
                 <input type="checkbox" id="chkExportIncludeReview" checked />
                 <span data-i18n="export_chk_review">包含待核对照片</span>
                 <span class="help-tip" onclick="event.preventDefault(); event.stopPropagation();" data-tip="建议勾选，避免漏发靠板色/防晒服找回的精彩冲浪背影照">!</span>
-              </label>
-              <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
-                <input type="checkbox" id="chkExportStaffFolders" />
-                <span data-i18n="export_chk_staff">单独生成教练文件夹</span>
-                <span class="help-tip" onclick="event.preventDefault(); event.stopPropagation();" data-tip="默认不勾：教练与学员的同框推板照已自动保留在对应学员文件夹中">!</span>
               </label>
               <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
                 <input type="checkbox" id="chkExportZip" />
@@ -892,8 +892,9 @@
       </div>
       <div class="modal-body" style="gap:10px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; background:rgba(139,92,246,0.1); border:1px solid rgba(167,139,250,0.35); border-radius:8px; padding:8px 12px; font-size:12.5px;">
-          <span>💡 点头像可放大看原图；标好教练、删掉路人后点「开始分拣」</span>
-          <div style="display:flex; gap:6px;">
+          <span>💡 点头像可看大图；默认按拍摄时间（+教练）标记场次，也可点「+ 课堂」自主建班</span>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <button class="btn btn-sm" onclick="openClassModal()">+ 课堂</button>
             <button class="btn btn-sm btn-purple" onclick="openVisualMergeModal();">合并同人</button>
             <button class="btn btn-sm" style="border-color:#f59e0b; color:#fde68a;" onclick="importClubCoachesNow()">载入常驻教练</button>
           </div>
@@ -902,8 +903,8 @@
         <!-- 俱乐部常驻教练库快览条 -->
         <div id="clubCoachesStrip" style="display:none; background:var(--bg-app); border:1px solid var(--border); border-radius:8px; padding:8px 12px; font-size:12px;"></div>
 
-        <!-- 角色卡片列表 -->
-        <div id="roleVerifyGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:10px; max-height:54vh; overflow-y:auto;"></div>
+        <!-- 按初步班级分组展示的角色卡片列表 -->
+        <div id="roleVerifyGrid" class="role-verify-sections"></div>
       </div>
       <div class="modal-footer" style="justify-content:space-between;">
         <div style="display:flex; gap:8px;">
@@ -941,7 +942,7 @@
     </div>
   </div>
 
-  <script src="/static/i18n.js?v=20261227k"></script>
-  <script src="/static/app.js?v=20261227k"></script>
+  <script src="/static/i18n.js?v=20261229a"></script>
+  <script src="/static/app.js?v=20261229a"></script>
 </body>
 </html>

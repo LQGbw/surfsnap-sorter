@@ -1296,9 +1296,67 @@ button, input, select {
 #roleVerifyModal { z-index: 1050; }
 #visualMergeModal { z-index: 1100; }
 #clubCoachesModal { z-index: 1120; }
+#classModal { z-index: 1160; }
 #avatarZoomModal { z-index: 1200; }
 #inspectModal { z-index: 1250; }
 #progressModal { z-index: 1500; }
+
+/* 岸边/水上小组照拍摄小技巧轻提示 & 核对人物按班分组视图 */
+.photo-habit-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 auto 18px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(14, 165, 233, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.30);
+  color: #bae6fd;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.role-verify-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 54vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.rv-class-section {
+  background: rgba(15, 23, 42, 0.45);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.rv-class-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid rgba(51, 65, 85, 0.65);
+  font-size: 12.5px;
+}
+
+.rv-class-header .badge,
+.rv-class-header .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rv-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 10px;
+}
 
 
 /* 小感叹号悬浮气泡注释 (.help-tip) */

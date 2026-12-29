@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from app.ai_engine import (
     BOARD_COLOR_PRESETS,
     analyze_single_photo,
+    auto_assign_preliminary_classes,
     auto_classify_session,
     auto_cluster_unknown_faces,
     bind_anchor_photo_to_student,
@@ -277,12 +278,15 @@ class FolderActionRequest(BaseModel):
 # ==================== 页面与系统接口 ====================
 
 
+_NO_CACHE_HEADERS = {"Cache-Control": "no-cache, must-revalidate"}
+
+
 @app.get("/")
 def serve_index() -> FileResponse:
     index_file = STATIC_DIR / "index.html"
     if not index_file.exists():
         raise HTTPException(status_code=404, detail="前端页面未找到")
-    return FileResponse(str(index_file))
+    return FileResponse(str(index_file), headers=_NO_CACHE_HEADERS)
 
 
 @app.get("/benchmark")
@@ -290,7 +294,7 @@ def serve_benchmark_page() -> FileResponse:
     bench_file = STATIC_DIR / "benchmark.html"
     if not bench_file.exists():
         raise HTTPException(status_code=404, detail="评测看板页面未找到")
-    return FileResponse(str(bench_file))
+    return FileResponse(str(bench_file), headers=_NO_CACHE_HEADERS)
 
 
 @app.get("/admin")
@@ -298,7 +302,7 @@ def serve_admin_page() -> FileResponse:
     admin_file = STATIC_DIR / "admin.html"
     if not admin_file.exists():
         raise HTTPException(status_code=404, detail="发卡管理台页面未找到")
-    return FileResponse(str(admin_file))
+    return FileResponse(str(admin_file), headers=_NO_CACHE_HEADERS)
 
 
 @app.get("/console")
@@ -306,7 +310,7 @@ def serve_console_page() -> FileResponse:
     console_file = STATIC_DIR / "console.html"
     if not console_file.exists():
         raise HTTPException(status_code=404, detail="统一总后台页面未找到")
-    return FileResponse(str(console_file))
+    return FileResponse(str(console_file), headers=_NO_CACHE_HEADERS)
 
 
 @app.get("/api/system/info")
@@ -493,7 +497,7 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
             for r in conn.execute(
                 """
                 SELECT id, session_id, stem, folder_rel, jpg_path, raw_path, thumb_path,
-                       capture_ts, capture_str, burst_id, burst_index, burst_size, width, height, ai_processed
+                       capture_ts, capture_str, has_exif_ts, burst_id, burst_index, burst_size, width, height, ai_processed
                 FROM photos
                 WHERE session_id = ?
                 ORDER BY capture_ts ASC, stem ASC
@@ -509,10 +513,16 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
         ]
 
     photo_thumb_map = {int(p["id"]): (p["thumb_path"], p["stem"]) for p in photos_raw}
+    photo_exif_time_map = {
+        int(p["id"]): float(p["capture_ts"] or 0.0)
+        for p in photos_raw
+        if int(p.get("has_exif_ts", 1)) == 1 and float(p.get("capture_ts") or 0.0) > 0
+    }
     tags_by_photo: dict[int, list[dict[str, Any]]] = {}
     count_by_student: dict[int, int] = {}
     review_by_student: dict[int, int] = {}
     student_tag_candidates: dict[int, list[tuple[int, float, int, str, str]]] = {}
+    student_ts_map: dict[int, list[float]] = {}
 
     source_priority = {
         "manual": 5,
@@ -542,6 +552,8 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
             student_tag_candidates.setdefault(sid, []).append(
                 (prio, float(t["confidence"]), pid, f"/thumbs/{t_path}", p_stem)
             )
+        if pid in photo_exif_time_map:
+            student_ts_map.setdefault(sid, []).append(photo_exif_time_map[pid])
 
     sess_dict = dict(sess)
     scene_prof = get_scene_profile(sess_dict.get("scene_type"))
@@ -574,12 +586,28 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
         if is_low:
             low_photo_students_cnt += 1
 
+        refs_for_stu = list_student_references(sid)
+        stu_ts_vals = list(student_ts_map.get(sid, []))
+        for r_item in refs_for_stu:
+            r_pid = r_item.get("photo_id")
+            if r_pid is not None and int(r_pid) in photo_exif_time_map:
+                stu_ts_vals.append(photo_exif_time_map[int(r_pid)])
+        active_time_span = ""
+        if stu_ts_vals:
+            from datetime import datetime as _dt
+
+            stu_ts_vals.sort()
+            t0_s = _dt.fromtimestamp(stu_ts_vals[0]).strftime("%H:%M")
+            t1_s = _dt.fromtimestamp(stu_ts_vals[-1]).strftime("%H:%M")
+            active_time_span = t0_s if t0_s == t1_s else f"{t0_s}-{t1_s}"
+
         students.append(
             {
                 "id": sid,
                 "class_id": s["class_id"],
                 "name": s["name"],
                 "note": s["note"],
+                "active_time_span": active_time_span,
                 "board_color": b_col,
                 "board_color_label": b_label,
                 "is_staff": is_staff_flag,
@@ -592,7 +620,7 @@ def api_get_session_detail(session_id: int) -> dict[str, Any]:
                 "face_proto_count": f_cnt,
                 "cloth_proto_count": c_cnt,
                 "board_proto_count": b_cnt + (1 if b_col in BOARD_COLOR_PRESETS else 0),
-                "references": list_student_references(sid),
+                "references": refs_for_stu,
                 "photo_count": p_cnt,
                 "review_count": review_by_student.get(sid, 0),
             }
@@ -863,6 +891,17 @@ def api_update_student(student_id: int, req: StudentUpdateRequest) -> dict[str, 
             "UPDATE students SET name = ?, class_id = ?, note = ?, board_color = ?, is_staff = ? WHERE id = ?",
             (new_name, new_cls, new_note, new_bcol, new_staff, student_id),
         )
+        old_name = str(row["name"] or "").strip()
+        if old_name and new_name != old_name:
+            conn.execute(
+                "UPDATE classes SET coach_name = ? WHERE session_id = ? AND coach_name = ?",
+                (new_name, int(row["session_id"]), old_name),
+            )
+        if new_staff == 1 and new_cls:
+            conn.execute(
+                "UPDATE classes SET coach_name = ? WHERE id = ? AND session_id = ? AND (coach_name IS NULL OR coach_name = '')",
+                (new_name, int(new_cls), int(row["session_id"])),
+            )
         updated = conn.execute("SELECT * FROM students WHERE id = ?", (student_id,)).fetchone()
     return dict(updated)
 
@@ -1160,6 +1199,18 @@ def api_auto_classify(session_id: int, req: ClassifyRequest) -> dict[str, str]:
 
     jid = create_bg_job("classify", "三重信号智能识别与连拍分拣", task)
     return {"job_id": jid}
+
+
+@app.post("/api/sessions/{session_id}/auto-group-classes")
+def api_auto_group_classes(session_id: int) -> dict[str, Any]:
+    """根据上课时段、教练同框与小组同框照，一键重新进行初步自动分班（支持一键撤销）。"""
+    with get_conn() as conn:
+        sess = conn.execute("SELECT id FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not sess:
+            raise HTTPException(status_code=404, detail="批次不存在")
+    save_undo_snapshot(session_id, "自动初步分班")
+    res = auto_assign_preliminary_classes(session_id=session_id, force_reassign=True)
+    return {"ok": True, **res}
 
 
 @app.post("/api/sessions/{session_id}/auto-cluster")

@@ -292,11 +292,27 @@ def check_models_ready() -> dict[str, Any]:
     }
 
 
+def _build_model_download_openers() -> list[urllib.request.OpenerDirector]:
+    """兼容 Windows 注册表本地 HTTP 代理被 urllib 误识为 https://127.0.0.1 导致 SSL EOF 的问题，并提供直连兜底。"""
+    openers: list[urllib.request.OpenerDirector] = [urllib.request.build_opener(urllib.request.ProxyHandler({}))]
+    sys_proxies = urllib.request.getproxies()
+    if sys_proxies:
+        fixed: dict[str, str] = {}
+        for k, v in sys_proxies.items():
+            val = str(v or "").strip()
+            if val.startswith("https://127.0.0.1") or val.startswith("https://localhost"):
+                val = "http://" + val[len("https://") :]
+            fixed[k] = val
+        # 国内 hf-mirror 直连最快排第一，代理排第二（访问 huggingface.co 源时自动生效）
+        openers.append(urllib.request.build_opener(urllib.request.ProxyHandler(fixed)))
+    return openers
+
+
 def download_model_file(
     fname: str,
     progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> Path:
-    """下载单个 ONNX 模型文件（优先国内 hf-mirror，支持实时字节进度回调）。"""
+    """下载单个 ONNX 模型文件（优先国内 hf-mirror 直连，自动兼容系统代理与跨平台 SSL）。"""
     ensure_runtime_dirs()
     target = resolve_model_path(fname)
     min_bytes = MODEL_MIN_BYTES.get(fname, 100_000)
@@ -306,36 +322,42 @@ def download_model_file(
     target = MODELS_DIR / fname
     tmp_target = MODELS_DIR / (fname + ".part")
     last_err: Exception | None = None
+    openers = _build_model_download_openers()
 
     for url in MODEL_MIRRORS.get(fname, []):
-        try:
-            if progress_cb:
-                progress_cb(0, 100, f"正在下载离线模型 {fname} ...")
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 SurfPhotoSorter/1.2"})
-            with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_target, "wb") as out:
-                total_len = int(resp.headers.get("Content-Length") or 0)
-                downloaded = 0
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb and total_len > 0:
-                        mb_done = downloaded / (1024 * 1024)
-                        mb_tot = total_len / (1024 * 1024)
-                        progress_cb(downloaded, total_len, f"正在下载 {fname} ({mb_done:.1f}/{mb_tot:.1f} MB)...")
-            if tmp_target.exists() and tmp_target.stat().st_size >= min_bytes:
-                os.replace(tmp_target, target)
-                last_err = None
-                break
-        except Exception as exc:
-            last_err = exc
-            if tmp_target.exists():
-                try:
-                    tmp_target.unlink()
-                except OSError:
-                    pass
+        # hf-mirror 优先直连，huggingface.co / github 优先走系统代理
+        ordered_openers = list(reversed(openers)) if ("huggingface.co" in url or "github.com" in url) else openers
+        for opener in ordered_openers:
+            try:
+                if progress_cb:
+                    progress_cb(0, 100, f"正在下载离线模型 {fname} ...")
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 SurfPhotoSorter/1.3"})
+                with opener.open(req, timeout=90) as resp, open(tmp_target, "wb") as out:
+                    total_len = int(resp.headers.get("Content-Length") or 0)
+                    downloaded = 0
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        if progress_cb and total_len > 0:
+                            mb_done = downloaded / (1024 * 1024)
+                            mb_tot = total_len / (1024 * 1024)
+                            progress_cb(downloaded, total_len, f"正在下载 {fname} ({mb_done:.1f}/{mb_tot:.1f} MB)...")
+                if tmp_target.exists() and tmp_target.stat().st_size >= min_bytes:
+                    os.replace(tmp_target, target)
+                    last_err = None
+                    break
+            except Exception as exc:
+                last_err = exc
+                if tmp_target.exists():
+                    try:
+                        tmp_target.unlink()
+                    except OSError:
+                        pass
+        if last_err is None and target.exists() and target.stat().st_size >= min_bytes:
+            break
 
     if last_err is not None or not target.exists():
         raise RuntimeError(f"无法下载模型 {fname}，请检查网络或手动将模型放入 {MODELS_DIR}: {last_err}")

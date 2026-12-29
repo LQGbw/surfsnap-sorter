@@ -17,6 +17,7 @@ test_photos/
 *.arw
 static/public_auth_config.json
 static/qrcode_for_gh_*
+static/*_files/
 
 # ONNX 权重文件（首次运行会自动下载至 models/，避免仓库体积膨胀）
 models/*.onnx

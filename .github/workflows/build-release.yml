@@ -6,6 +6,9 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -19,7 +22,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Pre-download offline ONNX models for bundling
-        run: python -c "from app.ai_engine import ensure_profile_models; ensure_profile_models('pro_accurate'); ensure_profile_models('osnet_reid')"
+        run: python -c "from app.ai_engine import ensure_profile_models; ensure_profile_models('fast_light'); ensure_profile_models('pro_accurate'); ensure_profile_models('osnet_reid')"
       - name: Build Windows portable EXE
         run: pyinstaller --noconfirm surf_sorter.spec
       - name: Zip artifact
@@ -42,7 +45,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Pre-download offline ONNX models for bundling
-        run: python -c "from app.ai_engine import ensure_profile_models; ensure_profile_models('pro_accurate'); ensure_profile_models('osnet_reid')"
+        run: python -c "from app.ai_engine import ensure_profile_models; ensure_profile_models('fast_light'); ensure_profile_models('pro_accurate'); ensure_profile_models('osnet_reid')"
       - name: Build macOS .app bundle
         run: pyinstaller --noconfirm surf_sorter_mac.spec
       - name: Zip artifact
@@ -51,3 +54,20 @@ jobs:
         with:
           name: SurfSnapSorter-macOS-arm64
           path: SurfSnapSorter-macOS-arm64.zip
+
+  publish-github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+      - name: Publish Unified Dual-Platform Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_assets/SurfSnapSorter-Windows-x64.zip
+            release_assets/SurfSnapSorter-macOS-arm64.zip
+          generate_release_notes: true

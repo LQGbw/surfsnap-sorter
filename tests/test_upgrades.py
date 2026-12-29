@@ -250,6 +250,7 @@ def run_upgrade_tests() -> None:
                 conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         if coach_id is not None:
             delete_club_coach(coach_id)
+        save_model_config("pro_accurate", use_hw_accel=True, enable_osnet_reid=True)
         shutil.rmtree(tmp, ignore_errors=True)
 
     print("\n✅ 全部 5 项升级专项测试 100% 通过！")

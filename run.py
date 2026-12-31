@@ -12,13 +12,32 @@ import threading
 import time
 import webbrowser
 
-import uvicorn
-
 # 兼容 PyInstaller 打包后无控制台模式 (sys.stdout / sys.stderr 为 None)
 if sys.stdout is None:
     sys.stdout = io.StringIO()
 if sys.stderr is None:
     sys.stderr = io.StringIO()
+
+# 子进程主线程原生目录选择器入口（避免在 FastAPI 工作线程中调用 tkinter 触发 Windows Tcl_AsyncDelete 崩溃）
+if len(sys.argv) >= 2 and sys.argv[1] == "--pick-folder":
+    import tkinter as tk
+    from tkinter import filedialog
+
+    _title = sys.argv[2] if len(sys.argv) >= 3 else "选择文件夹"
+    _init = sys.argv[3] if len(sys.argv) >= 4 else ""
+    _root = tk.Tk()
+    _root.withdraw()
+    _root.attributes("-topmost", True)
+    _chosen = filedialog.askdirectory(title=_title, initialdir=_init or None)
+    _root.destroy()
+    if hasattr(sys.stdout, "buffer") and sys.stdout.buffer is not None:
+        sys.stdout.buffer.write((_chosen or "").encode("utf-8"))
+        sys.stdout.buffer.flush()
+    else:
+        print(_chosen or "", end="", flush=True)
+    raise SystemExit(0)
+
+import uvicorn
 
 from app.ai_engine import check_models_ready
 from app.database import init_db

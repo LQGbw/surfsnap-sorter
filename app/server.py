@@ -393,32 +393,45 @@ def api_pick_folder(req: FolderActionRequest) -> dict[str, str]:
             chosen = ""
         return {"path": str(Path(chosen).resolve()) if chosen else ""}
 
+    initial = req.path if (req.path and os.path.exists(req.path)) else ""
+    title_str = req.title or "选择文件夹"
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        initial = req.path if (req.path and os.path.exists(req.path)) else ""
-        chosen = filedialog.askdirectory(title=req.title or "选择文件夹", initialdir=initial or None)
-        root.destroy()
+        # 必须在独立子进程主线程中运行 tkinter，严禁在 FastAPI 工作线程内直接创建 tk.Tk()，
+        # 否则 Windows Python 3.13 GC 跨线程回收 Tcl 句柄会触发 Tcl_AsyncDelete 直接终止整个服务进程！
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--pick-folder", title_str, initial]
+        else:
+            tk_script = (
+                "import sys, tkinter as tk\n"
+                "from tkinter import filedialog\n"
+                "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True)\n"
+                "p = filedialog.askdirectory(title=sys.argv[1], initialdir=sys.argv[2] or None)\n"
+                "r.destroy()\n"
+                "sys.stdout.buffer.write((p or '').encode('utf-8'))\n"
+            )
+            cmd = [sys.executable, "-c", tk_script, title_str, initial]
+        out_bytes = subprocess.run(cmd, capture_output=True, timeout=180)
+        if out_bytes.returncode == 0:
+            chosen = (out_bytes.stdout or b"").decode("utf-8", errors="replace").strip()
+        else:
+            raise RuntimeError("tk subprocess returned non-zero")
     except Exception:
         # PowerShell FolderBrowserDialog 兜底
         if os.name == "nt":
+            safe_ps_title = title_str.replace("'", "''")
             ps_cmd = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "$f = New-Object System.Windows.Forms.FolderBrowserDialog; "
-                f"$f.Description = '{req.title}'; "
+                f"$f.Description = '{safe_ps_title}'; "
                 "if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }"
             )
-            out = subprocess.run(
+            out_ps = subprocess.run(
                 ["powershell", "-NoProfile", "-STA", "-Command", ps_cmd],
                 capture_output=True,
-                text=True,
-                timeout=120,
+                timeout=180,
             )
-            chosen = (out.stdout or "").strip()
+            chosen = (out_ps.stdout or b"").decode("utf-8", errors="replace").strip()
 
     return {"path": str(Path(chosen).resolve()) if chosen else ""}
 
